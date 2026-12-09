@@ -115,6 +115,17 @@ impl ClientCore {
     }
 }
 
+/// Interface versions served by a later version's vtable. IVRCompositor_013 (OpenVR 0.9.18
+/// and 0.9.19) is IVRCompositor_014 without its last two methods, ForceReconnectProcess and
+/// SuspendRendering, so a caller of 013 never reaches the slots where they differ.
+fn alias_interface(interface: &CStr) -> &CStr {
+    if interface == c"IVRCompositor_013" {
+        c"IVRCompositor_014"
+    } else {
+        interface
+    }
+}
+
 impl vr::IVRClientCore002On003 for ClientCore {
     fn Init(&self, app_type: vr::EVRApplicationType) -> vr::EVRInitError {
         <Self as vr::IVRClientCore003_Interface>::Init(self, app_type, std::ptr::null())
@@ -209,7 +220,7 @@ impl IVRClientCore003_Interface for ClientCore {
         name_and_version: *const c_char,
         error: *mut vr::EVRInitError,
     ) -> *mut c_void {
-        let interface = unsafe { CStr::from_ptr(name_and_version) };
+        let interface = alias_interface(unsafe { CStr::from_ptr(name_and_version) });
         debug!("requested interface {interface:?}");
 
         if !error.is_null() {
@@ -262,7 +273,7 @@ impl IVRClientCore003_Interface for ClientCore {
             .into_boxed_slice()
         });
 
-        let interface = unsafe { CStr::from_ptr(interface_version) };
+        let interface = alias_interface(unsafe { CStr::from_ptr(interface_version) });
         debug!("app asking about interface: {interface:?}");
         if KNOWN_INTERFACES.contains(&interface) {
             vr::EVRInitError::None
