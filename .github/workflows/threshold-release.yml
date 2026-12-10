@@ -51,8 +51,27 @@ jobs:
               stream.write('VERSION=' + os.environ['VERSION'] + '\n')
               stream.write('PREFIX=' + os.environ['RUNNER_TEMP'] + '/threshold-prefix\n')
           PY
+      # DXMT's static LLVM takes most of its build. The key hashes the LLVM recipe, and
+      # only this repository's own runs can write the cache.
+      - name: Restore DXMT's LLVM
+        id: llvm
+        if: env.COMPONENT == 'dxmt'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/dxmt-llvm
+          key: dxmt-llvm-${{ matrix.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}-${{ matrix.os }}-${{ hashFiles('scripts/threshold-release/dxmt-llvm.sh') }}
       - name: Build isolated release prefix
+        id: build
+        env:
+          THRESHOLD_LLVM_PREFIX: ${{ runner.temp }}/dxmt-llvm
         run: bash scripts/threshold-release/build.sh
+      # Saved even if a later DXMT step fails, but only once LLVM installed completely.
+      - name: Save DXMT's LLVM
+        if: always() && env.COMPONENT == 'dxmt' && steps.llvm.outputs.cache-hit != 'true' && steps.build.outputs.llvm-ready == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/dxmt-llvm
+          key: dxmt-llvm-${{ matrix.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}-${{ matrix.os }}-${{ hashFiles('scripts/threshold-release/dxmt-llvm.sh') }}
       - name: Package relocatable artifact
         env:
           ROLE: ${{ matrix.role }}
@@ -71,7 +90,8 @@ jobs:
   publish:
     needs: build
     if: github.repository != 'NikNakk/macos-wine-xr'
-    runs-on: macos-15
+    # Only Python, git and gh: no macOS runner needed, and arm64 macOS runners rarely start.
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
