@@ -1,4 +1,7 @@
-use super::{ApplicationGpuTiming, GraphicsBackend, vulkan_timing::VulkanGpuTiming};
+use super::{
+    ApplicationGpuTiming, GraphicsBackend, vulkan_stage::StageDevice, vulkan_stage::StageRenderer,
+    vulkan_timing::VulkanGpuTiming,
+};
 use ash::vk::{self, Handle};
 use log::warn;
 use openvr as vr;
@@ -6,6 +9,28 @@ use openxr as xr;
 use std::collections::HashSet;
 use std::ffi::{CString, c_char};
 use std::sync::{LazyLock, Mutex};
+
+// Some applications submit VK_QUEUE_FAMILY_IGNORED instead of their queue family.
+// Recover only when there is exactly one possible queue, and verify its identity.
+// Probing other, potentially uncreated queues with vkGetDeviceQueue is invalid.
+fn resolve_queue_family_index(
+    families: &[vk::QueueFamilyProperties],
+    hint: u32,
+    submitted_queue: vk::Queue,
+    mut get_queue: impl FnMut(u32, u32) -> vk::Queue,
+) -> Option<u32> {
+    if families.get(hint as usize).is_some() {
+        return Some(hint);
+    }
+    if families.len() == 1
+        && families[0].queue_count == 1
+        && families[0].queue_flags.contains(vk::QueueFlags::GRAPHICS)
+        && get_queue(0, 0) == submitted_queue
+    {
+        return Some(0);
+    }
+    None
+}
 
 struct RealSessionData {
     images: Vec<vk::Image>,
@@ -25,6 +50,7 @@ pub struct VulkanData {
     real_data: Option<RealSessionData>,
     gpu_timing_requested: bool,
     gpu_timing: Option<VulkanGpuTiming>,
+    stage: Option<StageRenderer>,
 }
 
 impl Drop for VulkanData {
@@ -33,6 +59,7 @@ impl Drop for VulkanData {
             self.device.device_wait_idle().unwrap();
         }
         drop(self.gpu_timing.take());
+        drop(self.stage.take());
         match &self.real_data {
             // Temporary session - we created these handles, so let's destroy them
             None => unsafe {
@@ -333,6 +360,72 @@ impl GraphicsBackend for VulkanData {
         }
     }
 
+    fn stage_swapchain_info(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Option<xr::SwapchainCreateInfo<Self::Api>> {
+        Some(xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | xr::SwapchainUsageFlags::TRANSFER_DST,
+            format: vk::Format::R8G8B8A8_SRGB.as_raw() as _,
+            sample_count: 1,
+            width,
+            height,
+            face_count: 1,
+            array_size: 2,
+            mip_count: 1,
+        })
+    }
+
+    fn supports_stage_rendering(&self) -> bool {
+        true
+    }
+
+    fn render_stage(
+        &mut self,
+        stage: &crate::stage::StageAsset,
+        views: &[xr::View; 2],
+        image_index: usize,
+        extent: xr::Extent2Di,
+    ) -> Result<(), String> {
+        let data = self
+            .real_data
+            .as_ref()
+            .ok_or("stage render before swapchain images were stored")?;
+        let format = data.format;
+        if self
+            .stage
+            .as_ref()
+            .is_none_or(|r| r.stage_id != stage.id || r.target_format != format)
+        {
+            drop(self.stage.take());
+            let ctx = StageDevice {
+                instance: &self.instance,
+                physical_device: self.physical_device,
+                device: &self.device,
+                queue: self.queue,
+                queue_family_index: self.queue_family_index,
+            };
+            let renderer = StageRenderer::new(&ctx, stage, format)?;
+            log::info!(
+                "Vulkan stage renderer ready for {:?}: format={format:?}",
+                stage.source_path
+            );
+            self.stage = Some(renderer);
+        }
+        let images = &self.real_data.as_ref().unwrap().images;
+        self.stage
+            .as_mut()
+            .unwrap()
+            .render(stage, images, image_index, views, extent)
+    }
+
+    fn clear_stage(&mut self) {
+        drop(self.stage.take());
+    }
+
     fn copy_overlay_to_swapchain(
         &mut self,
         texture: *const vr::VRVulkanTextureData_t,
@@ -525,16 +618,34 @@ impl VulkanData {
             )
         };
 
+        let physical_device = vk::PhysicalDevice::from_raw(data.m_pPhysicalDevice as _);
+        let queue = vk::Queue::from_raw(data.m_pQueue as _);
+        let families =
+            unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+        let queue_family_index = resolve_queue_family_index(
+            &families, data.m_nQueueFamilyIndex, queue,
+            |family, index| unsafe { device.get_device_queue(family, index) },
+        ).unwrap_or_else(|| panic!(
+            "Invalid Vulkan queue-family index {} ({} families); submitted queue cannot be identified safely",
+            data.m_nQueueFamilyIndex, families.len()
+        ));
+        if queue_family_index != data.m_nQueueFamilyIndex {
+            warn!(
+                "Application supplied Vulkan queue-family index {}; recovered family {} by matching its sole queue",
+                data.m_nQueueFamilyIndex, queue_family_index
+            );
+        }
         let mut backend = Self {
             _entry: entry,
             instance,
-            physical_device: vk::PhysicalDevice::from_raw(data.m_pPhysicalDevice as _),
+            physical_device,
             device,
-            queue: vk::Queue::from_raw(data.m_pQueue as _),
-            queue_family_index: data.m_nQueueFamilyIndex,
+            queue,
+            queue_family_index,
             real_data: Default::default(),
             gpu_timing_requested: std::env::var("XRIZER_VULKAN_GPU_TIMING").as_deref() == Ok("1"),
             gpu_timing: None,
+            stage: None,
         };
         if backend.gpu_timing_requested {
             backend.gpu_timing = unsafe {
@@ -562,11 +673,12 @@ impl VulkanData {
             .split_ascii_whitespace()
             .map(|ext| CString::new(ext).unwrap())
             .collect();
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        #[cfg_attr(any(not(target_os = "macos"), test), allow(unused_mut))]
         let mut inst_exts = inst_exts;
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        #[cfg_attr(any(not(target_os = "macos"), test), allow(unused_mut))]
         let mut inst_flags = vk::InstanceCreateFlags::empty();
-        #[cfg(target_os = "macos")]
+        // The test entry is fakexr's, which has no loader to ask.
+        #[cfg(all(target_os = "macos", not(test)))]
         portability::add_instance_enumeration(&entry, &mut inst_exts, &mut inst_flags);
         let inst_exts: Vec<*const c_char> = inst_exts.iter().map(|ext| ext.as_ptr()).collect();
 
@@ -602,12 +714,14 @@ impl VulkanData {
             .split_ascii_whitespace()
             .map(|ext| CString::new(ext).unwrap())
             .collect();
+        #[cfg_attr(any(not(target_os = "macos"), test), allow(unused_mut))]
         let mut dev_exts = dev_exts;
-        #[cfg(target_os = "macos")]
+        // The test entry is fakexr's, which has no loader to ask.
+        #[cfg(all(target_os = "macos", not(test)))]
         portability::add_device_subset(&instance, physical_device, &mut dev_exts);
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         let timeline_handoff = std::env::var("XRIZER_MACOS_TIMELINE_HANDOFF").as_deref() == Ok("1");
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(not(target_os = "macos"), test))]
         let timeline_handoff = false;
         if timeline_handoff {
             let supported =
@@ -686,6 +800,7 @@ impl VulkanData {
             real_data: Default::default(),
             gpu_timing_requested: std::env::var("XRIZER_VULKAN_GPU_TIMING").as_deref() == Ok("1"),
             gpu_timing: None,
+            stage: None,
         }
     }
 }
@@ -1022,7 +1137,7 @@ fn new_entry() -> ash::Entry {
 /// VK_KHR_portability_subset must have it enabled. Apps that hand xrizer their own instance and
 /// device have done this themselves; this is for the temporary session xrizer makes itself.
 #[cfg(target_os = "macos")]
-mod portability {
+pub(super) mod portability {
     use ash::vk;
     use log::{info, warn};
     use std::ffi::{CStr, CString};
@@ -1204,5 +1319,52 @@ mod native_overlay_pipeline_tests {
             device.destroy_device(None);
             instance.destroy_instance(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_family_recovery_tests {
+    use super::*;
+    #[test]
+    fn recover_only_an_unambiguous_matching_queue() {
+        let family = vk::QueueFamilyProperties {
+            queue_flags: vk::QueueFlags::GRAPHICS,
+            queue_count: 1,
+            ..Default::default()
+        };
+        let queue = vk::Queue::from_raw(7);
+        assert_eq!(
+            resolve_queue_family_index(&[family], u32::MAX, queue, |f, i| {
+                assert_eq!((f, i), (0, 0));
+                queue
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_queue_family_index(&[family], u32::MAX, queue, |_, _| vk::Queue::from_raw(8)),
+            None
+        );
+        assert_eq!(
+            resolve_queue_family_index(&[family, family], u32::MAX, queue, |_, _| panic!(
+                "must not probe uncreated queues"
+            )),
+            None
+        );
+        let multiple = vk::QueueFamilyProperties {
+            queue_count: 2,
+            ..family
+        };
+        assert_eq!(
+            resolve_queue_family_index(&[multiple], u32::MAX, queue, |_, _| panic!(
+                "must not probe uncreated queues"
+            )),
+            None
+        );
+        assert_eq!(
+            resolve_queue_family_index(&[family], 0, queue, |_, _| panic!(
+                "valid hint needs no recovery"
+            )),
+            Some(0)
+        );
     }
 }

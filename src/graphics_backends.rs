@@ -1,11 +1,16 @@
 mod d3d11;
 #[cfg(target_os = "windows")]
+mod d3d11_gl;
+#[cfg(target_os = "windows")]
 mod d3d11_stage;
+#[cfg(target_os = "windows")]
+mod d3d11_timing;
 #[cfg(target_os = "linux")]
 mod gl;
 #[cfg(not(target_os = "linux"))]
 mod gl_stub;
 mod vulkan;
+mod vulkan_stage;
 mod vulkan_timing;
 
 pub use d3d11::D3D11Data;
@@ -27,7 +32,28 @@ pub struct ApplicationGpuTiming {
     pub pre_submit_gpu_ms: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GpuTiming {
+    pub frame: u32,
+    pub milliseconds: f64,
+}
+
 pub trait GraphicsBackend: Into<SupportedBackend> {
+    fn supports_format_conversion() -> bool {
+        true
+    }
+    fn requires_gpu_timing() -> bool {
+        false
+    }
+    /// Whether copies already apply inverted bounds, so the layer must not be flipped.
+    fn copies_apply_inverted_bounds(&self) -> bool {
+        false
+    }
+    fn begin_gpu_timing(&mut self, _frame: u32) {}
+    fn finish_gpu_timing(&mut self) {}
+    fn poll_gpu_timings(&mut self) -> Vec<GpuTiming> {
+        Vec::new()
+    }
     type Api: xr::Graphics + 'static;
     type OpenVrTexture: Copy;
     type NiceFormat: std::fmt::Debug;
@@ -69,9 +95,19 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
         image_index: usize,
     ) -> xr::Extent2Di;
 
+    /// Swapchain to create for a stage override when the application has not
+    /// submitted a frame yet; None if the backend cannot draw stages.
+    fn stage_swapchain_info(
+        &self,
+        _width: u32,
+        _height: u32,
+    ) -> Option<xr::SwapchainCreateInfo<Self::Api>> {
+        None
+    }
+
     /// Check before changing application swapchains for a stage override.
     fn supports_stage_rendering(&self) -> bool {
-        false
+        self.stage_swapchain_info(1, 1).is_some()
     }
 
     fn render_stage(
@@ -158,7 +194,7 @@ impl SupportedBackend {
         match texture_type {
             vr::ETextureType::DirectX => cfg!(target_os = "windows"),
             vr::ETextureType::Vulkan => true,
-            vr::ETextureType::OpenGL => cfg!(target_os = "linux"),
+            vr::ETextureType::OpenGL => cfg!(any(target_os = "linux", target_os = "windows")),
             #[cfg(test)]
             vr::ETextureType::Reserved => true,
             _ => false,
@@ -172,6 +208,10 @@ impl SupportedBackend {
                 let vk_texture = unsafe { &*(texture.handle as *const vr::VRVulkanTextureData_t) };
                 Some(Self::Vulkan(VulkanData::new(vk_texture)))
             }
+            // Windows: a D3D11 session fed by CPU copies of the GL texture.
+            #[cfg(target_os = "windows")]
+            vr::ETextureType::OpenGL => D3D11Data::new_for_gl().map(Self::D3D11),
+            #[cfg(not(target_os = "windows"))]
             vr::ETextureType::OpenGL => GlData::new().map(Self::OpenGL),
             #[cfg(test)]
             vr::ETextureType::Reserved => Some(Self::Fake(
