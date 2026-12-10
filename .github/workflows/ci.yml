@@ -117,15 +117,17 @@ jobs:
           libopenxr-dev \
           libx11-xcb-dev \
           glslc
-    - uses: dtolnay/rust-toolchain@stable
-      with:
-        components: rustfmt, clippy
     - uses: dtolnay/rust-toolchain@nightly
       with:
         components: miri
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
     - name: Build
       run: cargo xbuild --release --features static-openxr --verbose
     - name: Run tests
+      env:
+        CARGO_PROFILE_DEV_DEBUG: "2"
       run: cargo test --verbose
     - name: Set up Miri
       run: cargo +nightly miri setup
