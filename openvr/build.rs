@@ -610,6 +610,12 @@ fn versionify_interface(
             unreachable!();
         };
 
+        // OpenVR C++ methods use ECX for this and callee stack cleanup on Win32.
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+            && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86")
+        {
+            f.abi = Some(parse_quote!(extern "thiscall"));
+        }
         let mut args = f.inputs.iter_mut();
 
         // versionify this
@@ -1093,6 +1099,7 @@ fn generate_vtable_trait(
         });
         let fn_name = syn::Ident::new(fn_name, field.ident.as_ref().unwrap().span());
         let fn_output = &f.output;
+        let member_abi = &f.abi;
 
         // The Microsoft x64 C++ ABI keeps `this` in RCX and puts the hidden
         // return buffer for a large aggregate in RDX. Rust's `extern "C"`
@@ -1140,7 +1147,7 @@ fn generate_vtable_trait(
             let params = fn_args.clone();
             let call_args = fn_args_names_only.clone();
             parse_quote! {
-                extern "C" fn #fn_name<T: super::#trait_ident>(#(#params),*) #fn_output {
+                #member_abi fn #fn_name<T: super::#trait_ident>(#(#params),*) #fn_output {
                     #[cfg(feature = "tracing")]
                     let _span = tracy_client::span!();
                     #fn_enter_log
@@ -1173,7 +1180,7 @@ fn generate_vtable_trait(
             let call_args = fn_args_names_only.clone();
             let windows_bare: syn::ItemFn = parse_quote! {
                 #[cfg(target_os = "windows")]
-                extern "C" fn #windows_member_sret_name<T: super::#trait_ident>(
+                #member_abi fn #windows_member_sret_name<T: super::#trait_ident>(
                     #this_param,
                     result: *mut #output_ty,
                     #(#other_params),*
@@ -1202,7 +1209,7 @@ fn generate_vtable_trait(
             let fntable_dead_err =
                 format!("FnTable instance for {interface_name} has been destroyed");
             parse_quote! {
-                extern "C" fn #fn_name_fntable(#(#params),*) #fn_output {
+                extern "system" fn #fn_name_fntable(#(#params),*) #fn_output {
                     #[cfg(feature = "tracing")]
                     let _span = tracy_client::span!();
                     #fn_enter_log
@@ -1239,12 +1246,12 @@ fn generate_vtable_trait(
                 {
                     unsafe {
                         std::mem::transmute::<
-                            unsafe extern "C" fn(
+                            unsafe #member_abi fn(
                                 #this_param,
                                 result: *mut #output_ty,
                                 #(#other_params),*
                             ) -> *mut #output_ty,
-                            unsafe extern "C" fn(#(#params),*) #fn_output
+                            unsafe #member_abi fn(#(#params),*) #fn_output
                         >(#windows_member_sret_name::<T>)
                     }
                 }
@@ -1260,7 +1267,7 @@ fn generate_vtable_trait(
         let fntable_field: syn::Field = {
             // The FnTable version of the vtables are the same, except they omit the `this: *mut <interface>` argument
             let args_no_this = fn_args.clone().skip(1);
-            parse_quote!(#field_ident: unsafe extern "C" fn(#(#args_no_this),*) #fn_output)
+            parse_quote!(#field_ident: unsafe extern "system" fn(#(#args_no_this),*) #fn_output)
         };
         fntable_fields.push(fntable_field);
         let init: TokenStream = parse_quote!(#field_ident: #fn_name_fntable);

@@ -149,6 +149,10 @@ xrizer)
     cargo xbuild --locked --release --target x86_64-pc-windows-gnu --no-default-features
     cp target/x86_64-pc-windows-gnu/release/openvr_api.dll "$PREFIX/"
     cp target/x86_64-pc-windows-gnu/release/bin/vrclient_x64.dll "$PREFIX/bin/"
+    rustup target add i686-pc-windows-gnu
+    cargo xbuild --locked --release --target i686-pc-windows-gnu --no-default-features
+    cp target/i686-pc-windows-gnu/release/bin/vrclient.dll "$PREFIX/bin/"
+    file "$PREFIX/bin/vrclient.dll" | grep 'PE32 executable'
   else
     cargo xbuild --locked --release
     cp target/release/libxrizer.dylib "$PREFIX/"

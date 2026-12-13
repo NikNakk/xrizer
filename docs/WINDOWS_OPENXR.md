@@ -67,3 +67,33 @@ inherited initialization/teardown paths still panic on errors. Temporary device
 creation still uses the default adapter rather than the runtime's required LUID.
 The direct launcher defaults to manual fidelity; auto-fidelity was explicitly
 enabled for later hardware experiments. See the follow-up for exact limits.
+
+## Win32 OpenVR client
+
+For a 32-bit process such as HL2 VR's hl2.exe, install the i686 MinGW C++
+toolchain with DWARF exception handling, libclang, glslc and the Rust target.
+Use the same locked build as x64 with the i686 target.
+
+```sh
+rustup target add i686-pc-windows-gnu
+export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+export BINDGEN_EXTRA_CLANG_ARGS_i686_pc_windows_gnu="$(i686-w64-mingw32-g++ -E -x c++ -v /dev/null 2>&1 |
+    awk '/^ .*\/i686-w64-mingw32\/include/{printf "-isystem %s ",$1}')"
+XRIZER_VERSION=win32-dev cargo xbuild --locked --release \
+    --target i686-pc-windows-gnu --no-default-features
+```
+
+If Homebrew MinGW provides only SJLJ unwinding, set
+`CARGO_TARGET_I686_PC_WINDOWS_GNU_RUSTFLAGS=-Lnative=/path/to/dwarf/lib`
+to a directory containing the i686 DWARF libgcc_eh.a before building.
+The local test used Debian bookworm's gcc-mingw-w64-i686-posix archive.
+
+Copy `target/i686-pc-windows-gnu/release/bin/vrclient.dll` beside
+`vrclient_x64.dll` in the OpenVR runtime. Keep the game's openvr_api.dll.
+The client uses thiscall for virtual methods, stdcall for FnTable functions
+and cdecl for exported OpenVR entry points. Panic diagnostics go to the
+xrizer log because miniquad 0.4.8 cannot build its Win32 error dialog.
+
+The game also needs a 32-bit openxr_loader.dll and an OpenXR runtime
+registered for 32-bit processes. The x64 Wine bridge alone cannot serve
+this client. A successful VR_IsHmdPresent call verifies discovery only.
