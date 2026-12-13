@@ -2,6 +2,146 @@ use super::GraphicsBackend;
 use openvr as vr;
 use openxr as xr;
 
+/// Set to 1 to copy the first-submitted eye again when the second eye arrives.
+///
+/// SteamVR reads a submitted texture when it composites, after the frame's last Submit,
+/// but xrizer copies each eye the moment it is submitted. A game that submits its first
+/// eye before it has finished drawing into it (The Witness in `-vr` mode) then shows a
+/// half-drawn first eye. Copying that eye again at the second Submit picks up the rest.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const RECOPY_FIRST_EYE_VAR: &str = "XRIZER_D3D11_RECOPY_FIRST_EYE";
+
+/// One eye's copy into the swapchain: the image and eye slice it went to, and the
+/// texture, subresource and region (left, top, right, bottom) it came from.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct EyeCopy {
+    image_index: usize,
+    eye: u32,
+    texture: usize,
+    subresource: u32,
+    region: [u32; 4],
+}
+
+/// Remembers the first eye copied into each swapchain image, with `T` keeping its
+/// source texture alive, so that eye can be copied again when the second one arrives.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct FirstEyeTracker<T> {
+    first: Option<(EyeCopy, T)>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<T> FirstEyeTracker<T> {
+    const fn new() -> Self {
+        Self { first: None }
+    }
+
+    /// Records a copy just made. Returns the first eye's copy if it should be repeated
+    /// now: this is the other eye of the same image, from a different source. A game
+    /// that draws both eyes in turn into one texture and region has already overwritten
+    /// its first eye, so that copy is never repeated.
+    fn record(&mut self, copy: EyeCopy, source: T) -> Option<(EyeCopy, T)> {
+        match self.first.take() {
+            Some((first, first_source))
+                if first.image_index == copy.image_index && first.eye != copy.eye =>
+            {
+                let same_source = first.texture == copy.texture
+                    && first.subresource == copy.subresource
+                    && first.region == copy.region;
+                (!same_source).then_some((first, first_source))
+            }
+            _ => {
+                self.first = Some((copy, source));
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_eye_tests {
+    use super::*;
+
+    fn copy(image_index: usize, eye: u32, texture: usize, region: [u32; 4]) -> EyeCopy {
+        EyeCopy {
+            image_index,
+            eye,
+            texture,
+            subresource: 0,
+            region,
+        }
+    }
+
+    const FULL: [u32; 4] = [0, 0, 2800, 2856];
+
+    #[test]
+    fn separate_eye_textures_repeat_the_first_eye() {
+        let mut tracker = FirstEyeTracker::new();
+        let left = copy(1, 0, 0x100, FULL);
+        assert_eq!(tracker.record(left, ()), None);
+        assert_eq!(
+            tracker.record(copy(1, 1, 0x200, FULL), ()),
+            Some((left, ()))
+        );
+    }
+
+    #[test]
+    fn repeats_whichever_eye_came_first() {
+        let mut tracker = FirstEyeTracker::new();
+        let right = copy(0, 1, 0x200, FULL);
+        assert_eq!(tracker.record(right, ()), None);
+        assert_eq!(
+            tracker.record(copy(0, 0, 0x100, FULL), ()),
+            Some((right, ()))
+        );
+    }
+
+    #[test]
+    fn one_texture_reused_for_both_eyes_is_not_repeated() {
+        let mut tracker = FirstEyeTracker::new();
+        assert_eq!(tracker.record(copy(2, 0, 0x100, FULL), ()), None);
+        assert_eq!(tracker.record(copy(2, 1, 0x100, FULL), ()), None);
+    }
+
+    #[test]
+    fn halves_of_one_side_by_side_texture_repeat_the_first_eye() {
+        let mut tracker = FirstEyeTracker::new();
+        let left = copy(3, 0, 0x100, [0, 0, 1400, 2856]);
+        assert_eq!(tracker.record(left, ()), None);
+        assert_eq!(
+            tracker.record(copy(3, 1, 0x100, [1400, 0, 2800, 2856]), ()),
+            Some((left, ()))
+        );
+    }
+
+    #[test]
+    fn each_frame_starts_again() {
+        let mut tracker = FirstEyeTracker::new();
+        assert_eq!(tracker.record(copy(0, 0, 0x100, FULL), ()), None);
+        assert_eq!(tracker.record(copy(0, 1, 0x200, FULL), ()).is_some(), true);
+        // The next frame's first eye is remembered afresh, not paired with the last frame.
+        let next_left = copy(1, 0, 0x100, FULL);
+        assert_eq!(tracker.record(next_left, ()), None);
+        assert_eq!(
+            tracker.record(copy(1, 1, 0x200, FULL), ()),
+            Some((next_left, ()))
+        );
+    }
+
+    #[test]
+    fn a_lone_eye_from_an_earlier_image_is_dropped() {
+        let mut tracker = FirstEyeTracker::new();
+        assert_eq!(tracker.record(copy(0, 0, 0x100, FULL), ()), None);
+        // Only one eye reached image 0; image 1 must not repeat it.
+        let left = copy(1, 0, 0x100, FULL);
+        assert_eq!(tracker.record(left, ()), None);
+        assert_eq!(
+            tracker.record(copy(1, 1, 0x200, FULL), ()),
+            Some((left, ()))
+        );
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::super::d3d11_gl::GlSource;
@@ -10,6 +150,7 @@ mod platform {
     use super::*;
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
+    use std::sync::Mutex;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
@@ -26,6 +167,22 @@ mod platform {
         timings: GpuTimer,
         /// Set when the application submits OpenGL textures (names, not D3D11 pointers).
         gl: Option<GlSource>,
+        /// Present when `XRIZER_D3D11_RECOPY_FIRST_EYE` is enabled.
+        first_eye: Option<Mutex<FirstEyeTracker<ID3D11Texture2D>>>,
+    }
+
+    fn first_eye_tracker() -> Option<Mutex<FirstEyeTracker<ID3D11Texture2D>>> {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        let enabled = std::env::var(RECOPY_FIRST_EYE_VAR)
+            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+        if enabled {
+            LOGGED.call_once(|| {
+                log::info!(
+                    "{RECOPY_FIRST_EYE_VAR}: copying the first eye again at the second Submit"
+                )
+            });
+        }
+        enabled.then(|| Mutex::new(FirstEyeTracker::new()))
     }
 
     impl D3D11Data {
@@ -48,6 +205,7 @@ mod platform {
                     images: Vec::new(),
                     stage_renderer: None,
                     gl: None,
+                    first_eye: first_eye_tracker(),
                 })
             }
         }
@@ -82,6 +240,7 @@ mod platform {
                     images: Vec::new(),
                     stage_renderer: None,
                     gl: None,
+                    first_eye: first_eye_tracker(),
                 })
             }
         }
@@ -325,6 +484,42 @@ mod platform {
                     src_subresource,
                     Some(&src_box),
                 );
+            }
+
+            if let Some(tracker) = &self.first_eye {
+                let copy = EyeCopy {
+                    image_index,
+                    eye: eye as u32,
+                    texture: texture as usize,
+                    subresource: src_subresource,
+                    region: [src_box.left, src_box.top, src_box.right, src_box.bottom],
+                };
+                let repeat = tracker.lock().unwrap().record(copy, (*src).clone());
+                if let Some((first, first_src)) = repeat {
+                    let [left, top, right, bottom] = first.region;
+                    let first_box = D3D11_BOX {
+                        left,
+                        top,
+                        front: 0,
+                        right,
+                        bottom,
+                        back: 1,
+                    };
+                    // Same swapchain image as this eye: the tracker only pairs copies
+                    // with the same image index.
+                    unsafe {
+                        self.context.CopySubresourceRegion(
+                            &*dst,
+                            first.eye,
+                            0,
+                            0,
+                            0,
+                            &first_src,
+                            first.subresource,
+                            Some(&first_box),
+                        );
+                    }
+                }
             }
 
             extent

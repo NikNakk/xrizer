@@ -86,6 +86,8 @@ _XRIZER_CUSTOM_BINDINGS_DIR_ - This can be used to supply a directory that xrize
 
 _XRIZER_TRACKER_SERIALS_ - This is a semi-colon (`;`) separated list of device serial numbers to use as generic trackers. Can be used to assign controllers as FBT trackers.
 
+_XRIZER_D3D11_RECOPY_FIRST_EYE_ - Set to `1` for D3D11 games that submit their first eye before they have finished drawing into it, such as The Witness in `-vr` mode, where that eye shows a mix of two images. xrizer copies each eye as it is submitted, while SteamVR reads the textures later; with this set, xrizer copies the first eye again when the second eye is submitted. A game that draws both eyes in turn into the same texture and region is left as it is.
+
 # See also
 
 - [OpenComposite](https://gitlab.com/znixian/OpenOVR) - The original OpenVR/OpenXR implementation, much more mature than xrizer. Some of the code in this repo was rewritten based on OpenComposite.
