@@ -573,8 +573,21 @@ impl vr::IVRSystem026_Interface for System {
         result.is_some()
     }
 
-    fn GetEventTypeNameFromEnum(&self, _: vr::EVREventType) -> *const std::os::raw::c_char {
-        todo!()
+    fn GetEventTypeNameFromEnum(&self, event: vr::EVREventType) -> *const std::os::raw::c_char {
+        // SteamVR answers with the enum's C++ name ("VREvent_Quit"). The strings live
+        // for the process, as callers keep the pointer; there is one per event type.
+        static NAMES: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<vr::EVREventType, &'static std::ffi::CStr>>,
+        > = std::sync::OnceLock::new();
+        let mut names = NAMES.get_or_init(Default::default).lock().unwrap();
+        names
+            .entry(event)
+            .or_insert_with(|| {
+                let name = std::ffi::CString::new(format!("VREvent_{event:?}"))
+                    .expect("event names hold no NUL");
+                Box::leak(name.into_boxed_c_str())
+            })
+            .as_ptr()
     }
 
     fn PollNextEventWithPoseAndOverlays(
@@ -1226,6 +1239,23 @@ mod tests {
     use std::ffi::CStr;
     use std::sync::atomic::Ordering;
     use vr::IVRSystem022_Interface;
+
+    #[test]
+    fn event_type_names_match_steamvr() {
+        let xr = Arc::new(OpenXrData::new(&Injector::default()).unwrap());
+        let system = System::new(xr, &Injector::default());
+        let name = |event| unsafe { CStr::from_ptr(system.GetEventTypeNameFromEnum(event)) };
+        assert_eq!(name(vr::EVREventType::Quit).to_str().unwrap(), "VREvent_Quit");
+        assert_eq!(
+            name(vr::EVREventType::TrackedDeviceActivated).to_str().unwrap(),
+            "VREvent_TrackedDeviceActivated"
+        );
+        // The same pointer every time, as callers may keep it.
+        assert_eq!(
+            system.GetEventTypeNameFromEnum(vr::EVREventType::Quit),
+            system.GetEventTypeNameFromEnum(vr::EVREventType::Quit)
+        );
+    }
 
     #[test]
     fn quit_acknowledgement_preserves_session_state() {
