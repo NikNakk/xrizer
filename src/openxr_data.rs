@@ -60,6 +60,7 @@ impl<C: Compositor> Drop for OpenXrData<C> {
 #[allow(dead_code)] // Results aren't used, but they're printed
 #[allow(clippy::enum_variant_names)]
 pub enum InitError {
+    LoaderFailed(String),
     EnumeratingExtensionsFailed(xr::sys::Result),
     InstanceCreationFailed(xr::sys::Result),
     SystemCreationFailed(xr::sys::Result),
@@ -155,7 +156,7 @@ impl<C: Compositor> OpenXrData<C> {
 
         #[cfg(all(not(test), not(feature = "static-openxr"), not(target_os = "macos")))]
         let entry = unsafe { xr::Entry::load(&platform_info) }
-            .expect("Failed to load OpenXR loader — is libopenxr-loader installed?");
+            .map_err(|err| InitError::LoaderFailed(format!("{err:?}")))?;
 
         #[cfg(all(not(test), not(feature = "static-openxr"), target_os = "macos"))]
         let entry = load_macos_openxr_loader();

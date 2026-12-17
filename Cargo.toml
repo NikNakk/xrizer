@@ -59,16 +59,19 @@ serde_json = "1.0.127"
 slotmap = { workspace = true }
 time = { version = "0.3.36", features = ["formatting", "local-offset", "macros"] }
 tracy-client = { workspace = true, features = ["only-localhost", "demangle"], optional = true }
-egui = "0.31.1"
-egui-miniquad = "0.16"
-miniquad = "0.4.8"
-webbrowser = "1.0.5"
 derive_more = { workspace = true }
 obj = "0.10.2"
 tobj = "4.0.5"
 image = { version = "0.24.9", default-features = false, features = ["png", "tga"] }
 dds = { version = "0.2.0", default-features = false }
 lz4_flex = { version = "0.12.0", default-features = false, features = ["frame"] }
+
+# miniquad's Windows backend only builds on 64-bit Windows.
+[target.'cfg(not(all(windows, target_arch = "x86")))'.dependencies]
+egui = "0.31.1"
+egui-miniquad = "0.16"
+miniquad = "0.4.8"
+webbrowser = "1.0.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 glutin_glx_sys = "0.6.0"
