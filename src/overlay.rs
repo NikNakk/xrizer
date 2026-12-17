@@ -1437,7 +1437,8 @@ impl vr::IVROverlay029_Interface for OverlayMan {
     }
 
     fn WaitLatchSync(&self, _: u32) -> vr::EVROverlayError {
-        todo!()
+        crate::warn_unimplemented!("WaitLatchSync");
+        vr::EVROverlayError::RequestFailed
     }
 
     fn GetOverlayLatchedTexture(
@@ -1445,7 +1446,8 @@ impl vr::IVROverlay029_Interface for OverlayMan {
         _: vr::VROverlayHandle_t,
         _: *mut vr::SharedTextureHandle_t,
     ) -> vr::EVROverlayError {
-        todo!()
+        crate::warn_unimplemented!("GetOverlayLatchedTexture");
+        vr::EVROverlayError::RequestFailed
     }
 }
 
