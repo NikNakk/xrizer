@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-arm64", "os": "macos-26", "role": "openvr-runtime"}, {"platform": "windows-x86_64", "os": "ubuntu-24.04", "role": "openvr-runtime"}]
+        include: [{"platform": "macos-arm64", "os": "xcode-27", "role": "openvr-runtime"}, {"platform": "windows-x86_64", "os": "ubuntu-24.04", "role": "openvr-runtime"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
