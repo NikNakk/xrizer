@@ -123,6 +123,10 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: rustfmt, clippy
+    - name: Format check
+      run: cargo +stable fmt --check
+    - name: Clippy
+      run: cargo +stable clippy --workspace --all-targets
     - name: Build
       run: cargo xbuild --release --features static-openxr --verbose
     - name: Run tests
@@ -133,7 +137,3 @@ jobs:
       run: cargo +nightly miri setup
     - name: Run tests with Miri
       run: cargo +nightly miri test
-    - name: Format check
-      run: cargo +stable fmt --check
-    - name: Clippy
-      run: cargo +stable clippy --workspace --all-targets
