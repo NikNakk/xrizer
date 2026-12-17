@@ -38,6 +38,31 @@ struct RealSessionData {
     pool: vk::CommandPool,
     bufs: Vec<vk::CommandBuffer>,
     overlay_pipeline: Option<PipelineData>,
+    /// One per swapchain image: signalled when that image's last overlay copy has finished.
+    overlay_fences: Vec<vk::Fence>,
+    /// The game image view and framebuffer each image's last overlay copy uses. They are
+    /// destroyed only after its fence signals: the GPU may still be reading them.
+    overlay_pending: Vec<Option<(vk::Framebuffer, vk::ImageView)>>,
+}
+
+impl RealSessionData {
+    /// Waits for every overlay copy and destroys what the copies used.
+    fn release_overlay_resources(&mut self, device: &ash::Device) {
+        unsafe {
+            if !self.overlay_fences.is_empty() {
+                device
+                    .wait_for_fences(&self.overlay_fences, true, u64::MAX)
+                    .unwrap();
+            }
+            for (fb, view) in self.overlay_pending.iter_mut().filter_map(Option::take) {
+                device.destroy_framebuffer(fb, None);
+                device.destroy_image_view(view, None);
+            }
+            for fence in self.overlay_fences.drain(..) {
+                device.destroy_fence(fence, None);
+            }
+        }
+    }
 }
 
 pub struct VulkanData {
@@ -60,14 +85,15 @@ impl Drop for VulkanData {
         }
         drop(self.gpu_timing.take());
         drop(self.stage.take());
-        match &self.real_data {
+        match self.real_data.take() {
             // Temporary session - we created these handles, so let's destroy them
             None => unsafe {
                 self.device.destroy_device(None);
                 self.instance.destroy_instance(None);
             },
             // Real session - the handles come from the app, only destroy the command pool we created
-            Some(data) => unsafe {
+            Some(mut data) => unsafe {
+                data.release_overlay_resources(&self.device);
                 self.device.destroy_command_pool(data.pool, None);
                 if let Some(data) = &data.overlay_pipeline {
                     self.device.destroy_pipeline(data.pipeline, None);
@@ -168,13 +194,27 @@ impl GraphicsBackend for VulkanData {
                 .unwrap()
         };
 
-        if let Some(data) = self.real_data.replace(RealSessionData {
+        let overlay_fences = (0..images.len())
+            .map(|_| unsafe {
+                self.device
+                    .create_fence(
+                        &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                        None,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let overlay_pending = vec![None; images.len()];
+        if let Some(mut data) = self.real_data.replace(RealSessionData {
             images,
             format: vk::Format::from_raw(format as _),
             pool,
             bufs,
             overlay_pipeline: Default::default(),
+            overlay_fences,
+            overlay_pending,
         }) {
+            data.release_overlay_resources(&self.device);
             unsafe {
                 self.device.destroy_command_pool(data.pool, None);
             }
@@ -432,7 +472,7 @@ impl GraphicsBackend for VulkanData {
         bounds: vr::VRTextureBounds_t,
         image_index: usize,
     ) -> xr::Extent2Di {
-        let mut data = self.real_data.as_ref().unwrap();
+        let data = self.real_data.as_ref().unwrap();
         let buf = data.bufs[image_index];
         let texture = unsafe { texture.as_ref() }.unwrap();
         let (extent, offset) = texture_extent_from_bounds(texture, bounds);
@@ -446,26 +486,43 @@ impl GraphicsBackend for VulkanData {
                 height: extent.height,
             },
         };
-        let pipeline_data = match &data.overlay_pipeline {
-            Some(d) => {
-                assert_eq!(
-                    d.image_format, data.format,
-                    "Overlay image format unexpectedly changed"
-                );
-                d
-            }
+        match &data.overlay_pipeline {
+            Some(d) => assert_eq!(
+                d.image_format, data.format,
+                "Overlay image format unexpectedly changed"
+            ),
             None => {
-                self.real_data.as_mut().unwrap().overlay_pipeline = Some(PipelineData::new(
+                let pipeline = PipelineData::new(
                     &self.device,
                     vk::Format::from_raw(texture.m_nFormat as _),
                     data.format,
                     texture.m_nSampleCount,
                     &data.images,
-                ));
-                data = self.real_data.as_ref().unwrap();
-                data.overlay_pipeline.as_ref().unwrap()
+                );
+                self.real_data.as_mut().unwrap().overlay_pipeline = Some(pipeline);
             }
-        };
+        }
+
+        // This image's previous copy may still be running: wait for it before reusing its
+        // command buffer and descriptor set, then destroy the view and framebuffer it used.
+        let fence = self.real_data.as_ref().unwrap().overlay_fences[image_index];
+        unsafe {
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .unwrap();
+            self.device.reset_fences(&[fence]).unwrap();
+        }
+        if let Some((fb, view)) =
+            self.real_data.as_mut().unwrap().overlay_pending[image_index].take()
+        {
+            unsafe {
+                self.device.destroy_framebuffer(fb, None);
+                self.device.destroy_image_view(view, None);
+            }
+        }
+        let data = self.real_data.as_ref().unwrap();
+        let pipeline_data = data.overlay_pipeline.as_ref().unwrap();
+        let set = pipeline_data.sets[image_index];
 
         let swapchain_view = pipeline_data.image_views[image_index];
         let game_view = unsafe {
@@ -504,7 +561,7 @@ impl GraphicsBackend for VulkanData {
         unsafe {
             self.device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
-                    .dst_set(pipeline_data.set)
+                    .dst_set(set)
                     .dst_binding(0)
                     .dst_array_element(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -517,7 +574,7 @@ impl GraphicsBackend for VulkanData {
             )
         }
 
-        self.record_commands(buf, || unsafe {
+        self.record_commands_with_fence(buf, fence, || unsafe {
             self.device.cmd_bind_pipeline(
                 buf,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -541,7 +598,7 @@ impl GraphicsBackend for VulkanData {
                 vk::PipelineBindPoint::GRAPHICS,
                 pipeline_data.layout,
                 0,
-                &[pipeline_data.set],
+                &[set],
                 &[],
             );
             let pc = [bounds.uMin, bounds.uMax, bounds.vMin, bounds.vMax];
@@ -565,10 +622,8 @@ impl GraphicsBackend for VulkanData {
             self.device.cmd_end_render_pass(buf);
         });
 
-        unsafe {
-            self.device.destroy_framebuffer(fb, None);
-            self.device.destroy_image_view(game_view, None);
-        }
+        // The copy is in flight: keep what it uses until its fence signals.
+        self.real_data.as_mut().unwrap().overlay_pending[image_index] = Some((fb, game_view));
 
         xr::Extent2Di {
             width: extent.width as _,
@@ -578,6 +633,16 @@ impl GraphicsBackend for VulkanData {
 }
 impl VulkanData {
     pub fn record_commands(&self, buf: vk::CommandBuffer, cmds: impl FnOnce()) {
+        self.record_commands_with_fence(buf, vk::Fence::null(), cmds)
+    }
+
+    /// Records and submits `buf`, signalling `fence` (if not null) when it completes.
+    pub fn record_commands_with_fence(
+        &self,
+        buf: vk::CommandBuffer,
+        fence: vk::Fence,
+        cmds: impl FnOnce(),
+    ) {
         unsafe {
             self.device
                 .begin_command_buffer(
@@ -597,7 +662,7 @@ impl VulkanData {
                 .queue_submit(
                     self.queue,
                     &[vk::SubmitInfo::default().command_buffers(&[buf])],
-                    vk::Fence::null(),
+                    fence,
                 )
                 .unwrap();
         }
@@ -812,7 +877,8 @@ struct PipelineData {
     image_views: Vec<vk::ImageView>,
     image_format: vk::Format,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    /// One per swapchain image, so a copy still in flight keeps its own descriptor.
+    sets: Vec<vk::DescriptorSet>,
     sampler: vk::Sampler,
 }
 
@@ -936,23 +1002,24 @@ impl PipelineData {
             device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(1)
+                        .max_sets(images.len() as u32)
                         .pool_sizes(&[vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                            descriptor_count: 1,
+                            descriptor_count: images.len() as u32,
                         }]),
                     None,
                 )
                 .unwrap()
         };
-        let set = unsafe {
+        let set_layouts = vec![set_layout; images.len()];
+        let sets = unsafe {
             device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(pool)
-                        .set_layouts(&[set_layout]),
+                        .set_layouts(&set_layouts),
                 )
-                .unwrap()[0]
+                .unwrap()
         };
 
         let texture_coordinates_pc = vk::PushConstantRange {
@@ -1064,7 +1131,7 @@ impl PipelineData {
             image_views,
             image_format: target_format,
             pool,
-            set,
+            sets,
             sampler,
         }
     }
