@@ -1245,9 +1245,14 @@ mod tests {
         let xr = Arc::new(OpenXrData::new(&Injector::default()).unwrap());
         let system = System::new(xr, &Injector::default());
         let name = |event| unsafe { CStr::from_ptr(system.GetEventTypeNameFromEnum(event)) };
-        assert_eq!(name(vr::EVREventType::Quit).to_str().unwrap(), "VREvent_Quit");
         assert_eq!(
-            name(vr::EVREventType::TrackedDeviceActivated).to_str().unwrap(),
+            name(vr::EVREventType::Quit).to_str().unwrap(),
+            "VREvent_Quit"
+        );
+        assert_eq!(
+            name(vr::EVREventType::TrackedDeviceActivated)
+                .to_str()
+                .unwrap(),
             "VREvent_TrackedDeviceActivated"
         );
         // The same pointer every time, as callers may keep it.
