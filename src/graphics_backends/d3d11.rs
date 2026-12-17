@@ -118,7 +118,7 @@ mod first_eye_tests {
     fn each_frame_starts_again() {
         let mut tracker = FirstEyeTracker::new();
         assert_eq!(tracker.record(copy(0, 0, 0x100, FULL), ()), None);
-        assert_eq!(tracker.record(copy(0, 1, 0x200, FULL), ()).is_some(), true);
+        assert!(tracker.record(copy(0, 1, 0x200, FULL), ()).is_some());
         // The next frame's first eye is remembered afresh, not paired with the last frame.
         let next_left = copy(1, 0, 0x100, FULL);
         assert_eq!(tracker.record(next_left, ()), None);
