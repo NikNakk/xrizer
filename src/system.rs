@@ -153,6 +153,14 @@ impl ViewCache {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RecordedClipPlanes {
+    /// Standard depth (near < far) from `GetProjectionMatrix`.
+    pub forward: Option<(f32, f32)>,
+    /// Reversed depth (near > far, stored normalized as true near < far) from `GetProjectionMatrix`.
+    pub reversed: Option<(f32, f32)>,
+}
+
 #[derive(macros::InterfaceImpl)]
 #[interface = "IVRSystem"]
 #[versions(026, 023, 022, 021, 020, 019, 017, 016, 015, 014, 012, 011, 009)]
@@ -162,6 +170,7 @@ pub struct System {
     overlay: Injected<OverlayMan>,
     vtables: Vtables,
     views: Mutex<ViewCache>,
+    clip_planes: Mutex<RecordedClipPlanes>,
 }
 
 // Optional capability/gating diagnostics. Never dereference gaze outputs or
@@ -203,7 +212,12 @@ impl System {
             overlay: injector.inject(),
             vtables: Default::default(),
             views: Mutex::default(),
+            clip_planes: Mutex::default(),
         }
+    }
+
+    pub fn last_clip_planes(&self) -> RecordedClipPlanes {
+        *self.clip_planes.lock().unwrap()
     }
 
     fn application_gaze(&self) -> Option<crate::fdm_gaze::Sample> {
@@ -281,6 +295,14 @@ impl vr::IVRSystem026_Interface for System {
         }
     }
     fn GetProjectionMatrix(&self, eye: vr::EVREye, near_z: f32, far_z: f32) -> vr::HmdMatrix44_t {
+        if near_z.is_finite() && far_z.is_finite() && near_z > 0.0 && far_z > 0.0 && near_z != far_z {
+            let mut planes = self.clip_planes.lock().unwrap();
+            if near_z < far_z {
+                planes.forward = Some((near_z, far_z));
+            } else {
+                planes.reversed = Some((far_z, near_z));
+            }
+        }
         // https://github.com/ValveSoftware/openvr/wiki/IVRSystem::GetProjectionRaw
         let [mut left, mut right, mut up, mut down] = [0.0; 4];
         self.GetProjectionRaw(eye, &mut left, &mut right, &mut down, &mut up);
