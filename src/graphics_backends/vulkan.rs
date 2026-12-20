@@ -73,6 +73,9 @@ pub struct VulkanData {
     pub queue: vk::Queue,
     pub queue_family_index: u32,
     real_data: Option<RealSessionData>,
+    depth_images: Vec<vk::Image>,
+    depth_pool: Option<vk::CommandPool>,
+    depth_bufs: Vec<vk::CommandBuffer>,
     gpu_timing_requested: bool,
     gpu_timing: Option<VulkanGpuTiming>,
     stage: Option<StageRenderer>,
@@ -82,7 +85,12 @@ impl Drop for VulkanData {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().unwrap();
+            if let Some(pool) = self.depth_pool.take() {
+                self.device.destroy_command_pool(pool, None);
+            }
         }
+        self.depth_images.clear();
+        self.depth_bufs.clear();
         drop(self.gpu_timing.take());
         drop(self.stage.take());
         match self.real_data.take() {
@@ -161,6 +169,206 @@ impl GraphicsBackend for VulkanData {
         self.gpu_timing
             .as_mut()
             .and_then(|timing| timing.sample(frames_ago))
+    }
+
+    fn depth_swapchain_info_for_texture(
+        &self,
+        depth_handle: *mut std::ffi::c_void,
+        bounds: vr::VRTextureBounds_t,
+    ) -> Option<xr::SwapchainCreateInfo<Self::Api>> {
+        let texture = unsafe { depth_handle.cast::<vr::VRVulkanTextureData_t>().as_ref() }?;
+        if texture.m_nImage == 0
+            || texture.m_nWidth == 0
+            || texture.m_nHeight == 0
+            || texture.m_nSampleCount > 1
+        {
+            return None;
+        }
+        let (extent, _) = texture_extent_from_bounds(texture, bounds);
+        if extent.width == 0 || extent.height == 0 {
+            return None;
+        }
+        Some(xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | xr::SwapchainUsageFlags::TRANSFER_DST
+                | xr::SwapchainUsageFlags::SAMPLED,
+            format: texture.m_nFormat,
+            sample_count: 1,
+            width: extent.width,
+            height: extent.height,
+            face_count: 1,
+            array_size: 2,
+            mip_count: 1,
+        })
+    }
+
+    fn store_depth_swapchain_images(&mut self, images: Vec<u64>, _format: u32) {
+        let images: Vec<vk::Image> = images.into_iter().map(vk::Image::from_raw).collect();
+        let pool = unsafe {
+            self.device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                        .queue_family_index(self.queue_family_index),
+                    None,
+                )
+                .unwrap()
+        };
+        let bufs = unsafe {
+            self.device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count((images.len() * 2) as u32),
+                )
+                .unwrap()
+        };
+        if let Some(old_pool) = self.depth_pool.replace(pool) {
+            unsafe {
+                let _ = self.device.device_wait_idle();
+                self.device.destroy_command_pool(old_pool, None);
+            }
+        }
+        self.depth_images = images;
+        self.depth_bufs = bufs;
+    }
+
+    fn copy_depth_to_swapchain(
+        &self,
+        eye: vr::EVREye,
+        depth_handle: *mut std::ffi::c_void,
+        bounds: vr::VRTextureBounds_t,
+        image_index: usize,
+        submit_flags: vr::EVRSubmitFlags,
+    ) -> Option<xr::Extent2Di> {
+        let dst_image = *self.depth_images.get(image_index)?;
+        let buf = *self.depth_bufs.get(2 * image_index + eye as usize)?;
+        let ptr = depth_handle.cast::<vr::VRVulkanTextureData_t>();
+        if ptr.is_null() {
+            return None;
+        }
+        let (texture, array_layer) =
+            if (submit_flags & vr::EVRSubmitFlags::VulkanTextureWithArrayData).0 > 0 {
+                let data = unsafe { &*ptr.cast::<vr::VRVulkanTextureArrayData_t>() };
+                (&data._base, data.m_unArrayIndex)
+            } else {
+                (unsafe { &*ptr }, 0)
+            };
+        let (extent, offset) = texture_extent_from_bounds(texture, bounds);
+        let src_image = vk::Image::from_raw(texture.m_nImage);
+        self.record_commands(buf, || unsafe {
+            let dst_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: eye as u32,
+                layer_count: 1,
+            };
+            let src_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: array_layer,
+                layer_count: 1,
+            };
+            self.device.cmd_pipeline_barrier(
+                buf,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[
+                    vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                        old_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        image: src_image,
+                        subresource_range: src_range,
+                        ..Default::default()
+                    },
+                    vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                        old_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        image: dst_image,
+                        subresource_range: dst_range,
+                        ..Default::default()
+                    },
+                ],
+            );
+            let region = vk::ImageCopy {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: array_layer,
+                    layer_count: 1,
+                },
+                src_offset: vk::Offset3D {
+                    x: offset.x,
+                    y: offset.y,
+                    z: 0,
+                },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: eye as u32,
+                    layer_count: 1,
+                },
+                dst_offset: vk::Offset3D::default(),
+                extent: vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                },
+            };
+            self.device.cmd_copy_image(
+                buf,
+                src_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            self.device.cmd_pipeline_barrier(
+                buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[
+                    vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                        dst_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        new_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        image: src_image,
+                        subresource_range: src_range,
+                        ..Default::default()
+                    },
+                    vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                        dst_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::SHADER_READ,
+                        old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        new_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        image: dst_image,
+                        subresource_range: dst_range,
+                        ..Default::default()
+                    },
+                ],
+            );
+        });
+        Some(xr::Extent2Di {
+            width: extent.width as i32,
+            height: extent.height as i32,
+        })
     }
 
     fn get_texture(texture: &vr::Texture_t) -> Option<Self::OpenVrTexture> {
@@ -708,6 +916,9 @@ impl VulkanData {
             queue,
             queue_family_index,
             real_data: Default::default(),
+            depth_images: Vec::new(),
+            depth_pool: None,
+            depth_bufs: Vec::new(),
             gpu_timing_requested: std::env::var("XRIZER_VULKAN_GPU_TIMING").as_deref() == Ok("1"),
             gpu_timing: None,
             stage: None,
@@ -863,6 +1074,9 @@ impl VulkanData {
             queue,
             queue_family_index,
             real_data: Default::default(),
+            depth_images: Vec::new(),
+            depth_pool: None,
+            depth_bufs: Vec::new(),
             gpu_timing_requested: std::env::var("XRIZER_VULKAN_GPU_TIMING").as_deref() == Ok("1"),
             gpu_timing: None,
             stage: None,

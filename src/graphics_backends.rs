@@ -38,6 +38,62 @@ pub struct GpuTiming {
     pub milliseconds: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SubmittedDepth {
+    pub extent: xr::Extent2Di,
+    pub min_depth: f32,
+    pub max_depth: f32,
+    pub near_z: f32,
+    pub far_z: f32,
+}
+
+/// Depth texture candidate discovered automatically (e.g. via DXMT auto-depth) when
+/// the application did not pass `Submit_TextureWithDepth`.
+#[derive(Clone, Copy, Debug)]
+pub struct AutoDepthCandidate {
+    pub handle: *mut std::ffi::c_void,
+    pub min_depth: f32,
+    pub max_depth: f32,
+    pub near_z: f32,
+    pub far_z: f32,
+}
+
+/// Extract OpenXR `XrCompositionLayerDepthInfoKHR` `(min_depth, max_depth, near_z, far_z)`
+/// from OpenVR's `VRTextureDepthInfo_t::mProjection` and `vRange`.
+/// Supports standard-Z (`near < far`), reversed-Z (`near > far`), and infinite-far projections.
+pub fn extract_depth_planes(
+    proj: &vr::HmdMatrix44_t,
+    range: [f32; 2],
+) -> Option<(f32, f32, f32, f32)> {
+    let min_depth = if range[0].is_finite() { range[0] } else { 0.0 };
+    let max_depth = if range[1].is_finite() && range[1] != min_depth {
+        range[1]
+    } else {
+        1.0
+    };
+    let m22 = proj.m[2][2];
+    let m23 = proj.m[2][3];
+    if !m22.is_finite() || !m23.is_finite() || m23.abs() < 1e-9 {
+        return None;
+    }
+    // Right-handed OpenVR projection: z_ndc(d) = -m22 + m23 / d (with d = -z_cam > 0).
+    // At z_ndc = 0: d0 = m23 / m22. At z_ndc = 1: d1 = m23 / (1 + m22).
+    let d_at = |z: f32| -> f32 {
+        let denom = z + m22;
+        if denom.abs() < 1e-7 {
+            f32::INFINITY
+        } else {
+            m23 / denom
+        }
+    };
+    let near_z = d_at(0.0);
+    let far_z = d_at(1.0);
+    if !(near_z > 0.0 && far_z > 0.0) {
+        return None;
+    }
+    Some((min_depth, max_depth, near_z, far_z))
+}
+
 pub trait GraphicsBackend: Into<SupportedBackend> {
     fn supports_format_conversion() -> bool {
         true
@@ -129,6 +185,44 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
     fn application_gpu_timing(&mut self, _frames_ago: u32) -> Option<ApplicationGpuTiming> {
         None
     }
+
+    fn depth_swapchain_info_for_texture(
+        &self,
+        _depth_handle: *mut std::ffi::c_void,
+        _bounds: vr::VRTextureBounds_t,
+    ) -> Option<xr::SwapchainCreateInfo<Self::Api>> {
+        None
+    }
+
+    fn store_depth_swapchain_images(
+        &mut self,
+        _images: Vec<<Self::Api as xr::Graphics>::SwapchainImage>,
+        _format: <Self::Api as xr::Graphics>::Format,
+    ) {
+    }
+
+    fn copy_depth_to_swapchain(
+        &self,
+        _eye: vr::EVREye,
+        _depth_handle: *mut std::ffi::c_void,
+        _bounds: vr::VRTextureBounds_t,
+        _image_index: usize,
+        _submit_flags: vr::EVRSubmitFlags,
+    ) -> Option<xr::Extent2Di> {
+        None
+    }
+
+    fn auto_depth_for_eye(
+        &self,
+        _eye: vr::EVREye,
+        _color_texture: Self::OpenVrTexture,
+        _bounds: vr::VRTextureBounds_t,
+        _clip_planes: crate::system::RecordedClipPlanes,
+    ) -> Option<AutoDepthCandidate> {
+        None
+    }
+
+    fn release_auto_depth_handle(&self, _handle: *mut std::ffi::c_void) {}
 }
 
 #[derive(macros::Backends, TryInto, From)]
@@ -219,5 +313,61 @@ impl SupportedBackend {
             )),
             other => panic!("Unsupported texture type: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn make_proj(m22: f32, m23: f32, m32: f32) -> vr::HmdMatrix44_t {
+        let mut m = [[0.0f32; 4]; 4];
+        m[0][0] = 1.0;
+        m[1][1] = 1.0;
+        m[2][2] = m22;
+        m[2][3] = m23;
+        m[3][2] = m32;
+        vr::HmdMatrix44_t { m }
+    }
+
+    #[test]
+    fn extract_standard_right_handed_depth_planes() {
+        let near = 0.1f32;
+        let far = 1000.0f32;
+        // OpenVR GetProjectionMatrix (D3D [0,1], right-handed z_eye < 0):
+        // m22 = -far / (far - near), m23 = -(far * near) / (far - near), m32 = -1
+        let m22 = -far / (far - near);
+        let m23 = -(far * near) / (far - near);
+        let proj = make_proj(m22, m23, -1.0);
+        let (min_d, max_d, n, f) = extract_depth_planes(&proj, [0.0, 1.0]).expect("planes");
+        assert_eq!((min_d, max_d), (0.0, 1.0));
+        assert!((n - near).abs() < 1e-4, "near={n}");
+        assert!((f - far).abs() < 1e-1, "far={f}");
+    }
+
+    #[test]
+    fn extract_reversed_z_depth_planes() {
+        let near = 0.05f32;
+        let far = 500.0f32;
+        // Reversed-Z [0,1]: depth=1 at near, depth=0 at far
+        // m22 = near / (far - near), m23 = (far * near) / (far - near), m32 = -1
+        let m22 = near / (far - near);
+        let m23 = (far * near) / (far - near);
+        let proj = make_proj(m22, m23, -1.0);
+        let (min_d, max_d, n, f) = extract_depth_planes(&proj, [0.0, 1.0]).expect("planes");
+        assert_eq!((min_d, max_d), (0.0, 1.0));
+        // OpenXR reversed-Z: near_z > far_z (near_z = far, far_z = near)
+        assert!((n - far).abs() < 1e-1, "near_z (far)={n}");
+        assert!((f - near).abs() < 1e-4, "far_z (near)={f}");
+    }
+
+    #[test]
+    fn extract_reversed_z_infinite_far() {
+        let near = 0.1f32;
+        // Reversed-Z infinite far: z_ndc = near / (-z_eye) -> m22 = 0, m23 = near, m32 = -1
+        let proj = make_proj(0.0, near, -1.0);
+        let (_, _, n, f) = extract_depth_planes(&proj, [0.0, 1.0]).expect("planes");
+        assert!(n.is_infinite() && n > 0.0, "expected +inf near_z, got {n}");
+        assert!((f - near).abs() < 1e-4, "far_z (near)={f}");
     }
 }

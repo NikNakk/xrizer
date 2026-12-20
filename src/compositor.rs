@@ -367,7 +367,7 @@ impl openxr_data::Compositor for Compositor {
                 TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
             FrameStream: TryInto<xr::FrameStream<G::Api>>,
             DynFrameController: From<FrameController<G>>,
-            <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+            <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
         {
             FrameController::new(
                 session_data,
@@ -943,7 +943,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
                 TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
             for<'b> &'b crate::overlay::AnySwapchainMap:
                 TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
-            <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+            <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
         {
             ctrl.end_frame(session_data, system, display_time, overlays, stage)
         }
@@ -1105,6 +1105,8 @@ impl vr::IVRCompositor029_Interface for Compositor {
             session_data: &SessionData,
             eye: vr::EVREye,
             texture: &vr::Texture_t,
+            depth_info: Option<vr::VRTextureDepthInfo_t>,
+            clip_planes: crate::system::RecordedClipPlanes,
             bounds: vr::VRTextureBounds_t,
             flags: vr::EVRSubmitFlags,
         ) -> xr::Result<(), vr::EVRCompositorError>
@@ -1119,16 +1121,27 @@ impl vr::IVRCompositor029_Interface for Compositor {
                 session_data,
                 eye,
                 real_texture,
+                depth_info,
+                clip_planes,
                 texture.eColorSpace,
                 bounds,
                 flags,
             )
         }
 
+        let depth_info = extract_openvr_depth_info(texture as *const vr::Texture_t, submit_flags);
+        let clip_planes = self
+            .system
+            .get()
+            .map(|s| s.last_clip_planes())
+            .unwrap_or_default();
+
         if let Err(e) = ctrl.with_any_graphics_mut::<submit>((
             &session_lock,
             eye,
             texture,
+            depth_info,
+            clip_planes,
             bounds,
             submit_flags,
         )) {
@@ -1404,6 +1417,25 @@ struct SubmittedEye {
     flip_vertically: bool,
 }
 
+fn extract_openvr_depth_info(
+    texture: *const vr::Texture_t,
+    submit_flags: vr::EVRSubmitFlags,
+) -> Option<vr::VRTextureDepthInfo_t> {
+    if texture.is_null() || (submit_flags & vr::EVRSubmitFlags::TextureWithDepth).0 == 0 {
+        return None;
+    }
+    let depth = if (submit_flags & vr::EVRSubmitFlags::TextureWithPose).0 != 0 {
+        unsafe { (*(texture as *const vr::VRTextureWithPoseAndDepth_t)).depth }
+    } else {
+        unsafe { (*(texture as *const vr::VRTextureWithDepth_t)).depth }
+    };
+    if depth.handle.is_null() {
+        None
+    } else {
+        Some(depth)
+    }
+}
+
 struct SwapchainData<G: xr::Graphics> {
     swapchain: xr::Swapchain<G>,
     info: xr::SwapchainCreateInfo<G>,
@@ -1416,6 +1448,10 @@ struct FrameController<G: GraphicsBackend> {
     swapchain_data: Option<SwapchainData<G::Api>>,
     image_index: usize,
     image_acquired: bool,
+    depth_swapchain_data: Option<SwapchainData<G::Api>>,
+    depth_image_index: usize,
+    depth_image_acquired: bool,
+    depth_error_logged: bool,
     frame_error: Option<xr::sys::Result>,
     should_render: bool,
     app_suspend_render: bool,
@@ -1423,6 +1459,7 @@ struct FrameController<G: GraphicsBackend> {
     application_projection_override_logged: bool,
     unsupported_stage_logged: bool,
     eyes_submitted: [Option<SubmittedEye>; 2],
+    eyes_depth: [Option<crate::graphics_backends::SubmittedDepth>; 2],
     submitting_null: bool,
     backend: G,
 }
@@ -1442,7 +1479,7 @@ impl<G: GraphicsBackend> FrameController<G> {
     where
         for<'a> &'a openxr_data::GraphicalSession:
             TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
-        <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+        <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
     {
         assert!(
             is_valid_swapchain_info(create_info),
@@ -1476,7 +1513,7 @@ impl<G: GraphicsBackend> FrameController<G> {
     where
         for<'a> &'a openxr_data::GraphicalSession:
             TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
-        <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+        <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
     {
         let mut frame_error = None;
         let swapchain_data = if let Some(mut info) = create_info {
@@ -1506,6 +1543,10 @@ impl<G: GraphicsBackend> FrameController<G> {
             swapchain_data,
             image_index: 0,
             image_acquired: false,
+            depth_swapchain_data: None,
+            depth_image_index: 0,
+            depth_image_acquired: false,
+            depth_error_logged: false,
             frame_error,
             should_render: false,
             app_suspend_render: false,
@@ -1513,6 +1554,7 @@ impl<G: GraphicsBackend> FrameController<G> {
             application_projection_override_logged: false,
             unsupported_stage_logged: false,
             eyes_submitted: Default::default(),
+            eyes_depth: Default::default(),
             submitting_null: false,
             backend,
         }
@@ -1525,7 +1567,7 @@ impl<G: GraphicsBackend> FrameController<G> {
     ) where
         for<'a> &'a openxr_data::GraphicalSession:
             TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
-        <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+        <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
     {
         if self.frame_error.is_some() || !self.release_acquired_image() {
             return;
@@ -1579,6 +1621,106 @@ impl<G: GraphicsBackend> FrameController<G> {
             return self.runtime_error(result);
         }
         self.image_acquired = false;
+        self.release_depth_image();
+        true
+    }
+
+    fn release_depth_image(&mut self) {
+        if !self.depth_image_acquired {
+            return;
+        }
+        if let Some(data) = self.depth_swapchain_data.as_mut() {
+            let _ = unsafe {
+                (data.swapchain.instance().fp().release_swapchain_image)(
+                    data.swapchain.as_raw(),
+                    std::ptr::null(),
+                )
+            };
+        }
+        self.depth_image_acquired = false;
+    }
+
+    fn ensure_depth_swapchain_and_acquire(
+        &mut self,
+        session_data: &SessionData,
+        mut new_info: xr::SwapchainCreateInfo<G::Api>,
+    ) -> bool
+    where
+        for<'a> &'a openxr_data::GraphicalSession:
+            TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
+        <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
+    {
+        let usable = self.depth_swapchain_data.as_ref().is_some_and(|data| {
+            is_usable_swapchain(&data.info, data.initial_format, &new_info)
+        });
+        if !usable {
+            self.release_depth_image();
+            let initial_format = new_info.format;
+            if let Err(err) = session_data.check_format::<G>(&mut new_info) {
+                if !self.depth_error_logged {
+                    warn!("depth swapchain format unsupported: {err}");
+                    self.depth_error_logged = true;
+                }
+                return false;
+            }
+            let swapchain = match session_data.create_swapchain(&new_info) {
+                Ok(sc) => sc,
+                Err(err) => {
+                    if !self.depth_error_logged {
+                        warn!("depth swapchain creation failed: {err}");
+                        self.depth_error_logged = true;
+                    }
+                    return false;
+                }
+            };
+            let images = match swapchain.enumerate_images() {
+                Ok(imgs) => imgs,
+                Err(err) => {
+                    if !self.depth_error_logged {
+                        warn!("depth swapchain enumerate_images failed: {err}");
+                        self.depth_error_logged = true;
+                    }
+                    return false;
+                }
+            };
+            self.backend.store_depth_swapchain_images(images, new_info.format);
+            info!(
+                "Created depth swapchain: {}x{}, format = {:?}",
+                new_info.width, new_info.height, new_info.format
+            );
+            self.depth_swapchain_data = Some(SwapchainData {
+                swapchain,
+                info: new_info,
+                initial_format,
+            });
+            self.eyes_depth = [None; 2];
+        }
+        if self.depth_image_acquired {
+            return true;
+        }
+        let Some(data) = self.depth_swapchain_data.as_mut() else {
+            return false;
+        };
+        let Ok(index) = data.swapchain.acquire_image() else {
+            return false;
+        };
+        self.depth_image_index = index as usize;
+        self.depth_image_acquired = true;
+        let wait_info = xr::sys::SwapchainImageWaitInfo {
+            ty: xr::sys::SwapchainImageWaitInfo::TYPE,
+            next: std::ptr::null(),
+            timeout: xr::Duration::from_nanos(500_000_000),
+        };
+        let res = unsafe {
+            (data.swapchain.instance().fp().wait_swapchain_image)(
+                data.swapchain.as_raw(),
+                &wait_info,
+            )
+        };
+        if res != xr::sys::Result::SUCCESS {
+            self.release_depth_image();
+            return false;
+        }
         true
     }
 
@@ -1685,6 +1827,7 @@ impl<G: GraphicsBackend> FrameController<G> {
         }
         self.backend.begin_gpu_timing(index);
         self.eyes_submitted = [None; 2];
+        self.eyes_depth = [None; 2];
         self.submitting_null = false;
         trace!("frame begin");
     }
@@ -1694,6 +1837,8 @@ impl<G: GraphicsBackend> FrameController<G> {
         session_data: &SessionData,
         eye: vr::EVREye,
         texture: G::OpenVrTexture,
+        depth_info: Option<vr::VRTextureDepthInfo_t>,
+        clip_planes: crate::system::RecordedClipPlanes,
         color_space: vr::EColorSpace,
         bounds: vr::VRTextureBounds_t,
         submit_flags: vr::EVRSubmitFlags,
@@ -1702,7 +1847,7 @@ impl<G: GraphicsBackend> FrameController<G> {
         <G::Api as xr::Graphics>::Format: Eq,
         for<'b> &'b openxr_data::GraphicalSession:
             TryInto<&'b openxr_data::Session<G::Api>, Error: std::fmt::Display>,
-        <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+        <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
     {
         if self.frame_error.is_some() {
             return Err(vr::EVRCompositorError::RequestFailed);
@@ -1768,6 +1913,64 @@ impl<G: GraphicsBackend> FrameController<G> {
             Some(Default::default())
         };
 
+        // Optional depth layer forwarding (Submit_TextureWithDepth or DXMT auto-depth).
+        if self.should_render
+            && !self.app_suspend_render
+            && !self.submitting_null
+            && self.frame_error.is_none()
+            && session_data.session.instance().exts().khr_composition_layer_depth.is_some()
+        {
+            let mut from_auto_depth = false;
+            let depth_candidate = depth_info
+                .and_then(|di| {
+                    if di.handle.is_null() {
+                        return None;
+                    }
+                    let (min_depth, max_depth, near_z, far_z) =
+                        crate::graphics_backends::extract_depth_planes(&di.mProjection, di.vRange.v)?;
+                    Some(crate::graphics_backends::AutoDepthCandidate {
+                        handle: di.handle,
+                        min_depth,
+                        max_depth,
+                        near_z,
+                        far_z,
+                    })
+                })
+                .or_else(|| {
+                    let cand = self
+                        .backend
+                        .auto_depth_for_eye(eye, texture, bounds, clip_planes);
+                    if cand.is_some() {
+                        from_auto_depth = true;
+                    }
+                    cand
+                });
+            if let Some(cand) = depth_candidate {
+                if let Some(dinfo) = self.backend.depth_swapchain_info_for_texture(cand.handle, bounds) {
+                    if self.ensure_depth_swapchain_and_acquire(session_data, dinfo) {
+                        if let Some(extent) = self.backend.copy_depth_to_swapchain(
+                            eye,
+                            cand.handle,
+                            bounds,
+                            self.depth_image_index,
+                            submit_flags,
+                        ) {
+                            self.eyes_depth[eye as usize] = Some(crate::graphics_backends::SubmittedDepth {
+                                extent,
+                                min_depth: cand.min_depth,
+                                max_depth: cand.max_depth,
+                                near_z: cand.near_z,
+                                far_z: cand.far_z,
+                            });
+                        }
+                    }
+                }
+                if from_auto_depth {
+                    self.backend.release_auto_depth_handle(cand.handle);
+                }
+            }
+        }
+
         trace!(
             "[alyx-comp] submitted eye={eye:?} eye_ready={:?} projection_copy_enabled={}",
             self.eyes_submitted
@@ -1807,12 +2010,13 @@ impl<G: GraphicsBackend> FrameController<G> {
             TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
         for<'b> &'b crate::overlay::AnySwapchainMap:
             TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
-        <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+        <G::Api as xr::Graphics>::Format: Eq + std::fmt::Debug,
     {
         if self.frame_error.is_some() {
             return;
         }
         let mut proj_layer_views = Vec::new();
+        let mut depth_layer_infos: Vec<xr::sys::CompositionLayerDepthInfoKHR> = Vec::new();
         trace!(
             "[alyx-comp] end_frame begin should_render={} suspended={} fade_grid={} stage_active={} eye_ready={:?} submitting_null={} image_acquired={}",
             self.should_render,
@@ -2009,6 +2213,35 @@ impl<G: GraphicsBackend> FrameController<G> {
 
             let crate::system::ViewData { flags, views } =
                 system.get_views(session_data.current_origin_as_reference_space());
+            let use_depth = self.depth_swapchain_data.is_some()
+                && self.eyes_depth.iter().all(Option::is_some);
+            if use_depth {
+                let dsc = &self.depth_swapchain_data.as_ref().unwrap().swapchain;
+                depth_layer_infos = self
+                    .eyes_depth
+                    .iter()
+                    .enumerate()
+                    .map(|(eye_index, d)| {
+                        let d = d.unwrap();
+                        xr::sys::CompositionLayerDepthInfoKHR {
+                            ty: xr::sys::CompositionLayerDepthInfoKHR::TYPE,
+                            next: std::ptr::null(),
+                            sub_image: xr::sys::SwapchainSubImage {
+                                swapchain: dsc.as_raw(),
+                                image_rect: xr::Rect2Di {
+                                    extent: d.extent,
+                                    offset: xr::Offset2Di::default(),
+                                },
+                                image_array_index: eye_index as u32,
+                            },
+                            min_depth: d.min_depth,
+                            max_depth: d.max_depth,
+                            near_z: d.near_z,
+                            far_z: d.far_z,
+                        }
+                    })
+                    .collect();
+            }
             proj_layer_views = views
                 .into_iter()
                 .enumerate()
@@ -2044,10 +2277,16 @@ impl<G: GraphicsBackend> FrameController<G> {
                             offset: xr::Offset2Di::default(),
                         });
 
-                    xr::CompositionLayerProjectionView::new()
+                    let mut raw_view = xr::CompositionLayerProjectionView::new()
                         .fov(fov)
                         .pose(pose)
                         .sub_image(sub_image)
+                        .into_raw();
+                    if let Some(depth_info) = depth_layer_infos.get(eye_index) {
+                        raw_view.next =
+                            (depth_info as *const xr::sys::CompositionLayerDepthInfoKHR).cast();
+                    }
+                    unsafe { xr::CompositionLayerProjectionView::from_raw(raw_view) }
                 })
                 .collect()
         }

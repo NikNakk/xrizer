@@ -58,6 +58,59 @@ impl<T> FirstEyeTracker<T> {
     }
 }
 
+/// Maps a D3D11 depth or typeless depth DXGI format to a concrete OpenXR depth format.
+pub(crate) fn depth_format(dxgi_format: u32) -> Option<u32> {
+    match dxgi_format {
+        // DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT -> DXGI_FORMAT_D32_FLOAT
+        39 | 40 => Some(40),
+        // DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        19 | 20 => Some(20),
+        // DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT
+        44 | 45 => Some(45),
+        // DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM
+        53 | 55 => Some(55),
+        _ => None,
+    }
+}
+
+/// Resolves OpenXR `(near_z, far_z)` for an auto-captured depth buffer using
+/// `GetProjectionMatrix` history (and optional env overrides) plus the DXMT
+/// clear depth value (`< 0.5` indicates reversed-Z, where OpenXR encodes
+/// `near_z > far_z`).
+pub(crate) fn auto_depth_clip_planes(
+    clear_depth: f32,
+    recorded: crate::system::RecordedClipPlanes,
+) -> (f32, f32) {
+    let reversed = clear_depth < 0.5;
+    let env_near = std::env::var("XRIZER_AUTO_DEPTH_NEAR_Z")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let env_far = std::env::var("XRIZER_AUTO_DEPTH_FAR_Z")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let (mut near_z, mut far_z) = if let (Some(n), Some(f)) = (env_near, env_far) {
+        (n, f)
+    } else if reversed {
+        recorded
+            .reversed
+            .or(recorded.forward)
+            .unwrap_or((1000.0, 0.1))
+    } else {
+        recorded
+            .forward
+            .or(recorded.reversed)
+            .unwrap_or((0.1, 1000.0))
+    };
+    if reversed && near_z < far_z {
+        std::mem::swap(&mut near_z, &mut far_z);
+    } else if !reversed && near_z > far_z {
+        std::mem::swap(&mut near_z, &mut far_z);
+    }
+    (near_z, far_z)
+}
+
 #[cfg(test)]
 mod first_eye_tests {
     use super::*;
@@ -140,6 +193,29 @@ mod first_eye_tests {
             Some((left, ()))
         );
     }
+
+    #[test]
+    fn depth_format_maps_typeless_and_concrete_depth_formats() {
+        assert_eq!(depth_format(39), Some(40));
+        assert_eq!(depth_format(40), Some(40));
+        assert_eq!(depth_format(44), Some(45));
+        assert_eq!(depth_format(45), Some(45));
+        assert_eq!(depth_format(19), Some(20));
+        assert_eq!(depth_format(53), Some(55));
+        assert_eq!(depth_format(28), None);
+    }
+
+    #[test]
+    fn auto_depth_clip_planes_respects_clear_depth_orientation() {
+        let rec = crate::system::RecordedClipPlanes {
+            forward: Some((0.05, 500.0)),
+            reversed: None,
+        };
+        // Standard-Z clear (1.0) keeps near < far.
+        assert_eq!(auto_depth_clip_planes(1.0, rec), (0.05, 500.0));
+        // Reversed-Z clear (0.0) flips to OpenXR near_z > far_z.
+        assert_eq!(auto_depth_clip_planes(0.0, rec), (500.0, 0.05));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -163,12 +239,56 @@ mod platform {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         images: Vec<usize>,
+        depth_images: Vec<usize>,
         stage_renderer: Option<StageRenderer>,
         timings: GpuTimer,
         /// Set when the application submits OpenGL textures (names, not D3D11 pointers).
         gl: Option<GlSource>,
         /// Present when `XRIZER_D3D11_RECOPY_FIRST_EYE` is enabled.
         first_eye: Option<Mutex<FirstEyeTracker<ID3D11Texture2D>>>,
+    }
+
+    type DxmtGetAutoDepthFn = unsafe extern "system" fn(
+        device: *mut c_void,
+        eye: u32,
+        expected_width: u32,
+        expected_height: u32,
+        out_texture: *mut *mut c_void,
+        out_clear_depth: *mut f32,
+    ) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+    }
+
+    fn resolve_dxmt_auto_depth() -> Option<DxmtGetAutoDepthFn> {
+        static FN: std::sync::OnceLock<Option<DxmtGetAutoDepthFn>> = std::sync::OnceLock::new();
+        *FN.get_or_init(|| unsafe {
+            let hmod = GetModuleHandleA(b"d3d11.dll\0".as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(hmod, b"DXMTGetAutoDepthForEye\0".as_ptr());
+            if proc.is_null() {
+                None
+            } else {
+                log::info!("xrizer: resolved DXMTGetAutoDepthForEye from d3d11.dll");
+                Some(std::mem::transmute::<*mut c_void, DxmtGetAutoDepthFn>(proc))
+            }
+        })
+    }
+
+    fn auto_depth_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let check = |var: &str| {
+                std::env::var(var)
+                    .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+            };
+            check("DXMT_AUTO_DEPTH") || check("XRIZER_AUTO_DEPTH")
+        })
     }
 
     fn first_eye_tracker() -> Option<Mutex<FirstEyeTracker<ID3D11Texture2D>>> {
@@ -203,6 +323,7 @@ mod platform {
                     device,
                     context,
                     images: Vec::new(),
+                    depth_images: Vec::new(),
                     stage_renderer: None,
                     gl: None,
                     first_eye: first_eye_tracker(),
@@ -238,6 +359,7 @@ mod platform {
                     device,
                     context,
                     images: Vec::new(),
+                    depth_images: Vec::new(),
                     stage_renderer: None,
                     gl: None,
                     first_eye: first_eye_tracker(),
@@ -619,6 +741,130 @@ mod platform {
 
         fn clear_stage(&mut self) {
             self.stage_renderer = None;
+        }
+
+        fn depth_swapchain_info_for_texture(
+            &self,
+            depth_handle: *mut c_void,
+            bounds: vr::VRTextureBounds_t,
+        ) -> Option<xr::SwapchainCreateInfo<Self::Api>> {
+            if self.gl.is_some() || depth_handle.is_null() {
+                return None;
+            }
+            let desc = Self::texture_desc(depth_handle);
+            if desc.SampleDesc.Count != 1 || desc.ArraySize == 0 {
+                return None;
+            }
+            let format = depth_format(desc.Format.0 as u32)?;
+            let (_, extent) = Self::rect_from_bounds(&desc, bounds);
+            if extent.width <= 0 || extent.height <= 0 {
+                return None;
+            }
+            Some(xr::SwapchainCreateInfo {
+                create_flags: xr::SwapchainCreateFlags::EMPTY,
+                usage_flags: xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | xr::SwapchainUsageFlags::TRANSFER_DST,
+                format,
+                sample_count: 1,
+                width: extent.width as u32,
+                height: extent.height as u32,
+                face_count: 1,
+                array_size: 2,
+                mip_count: 1,
+            })
+        }
+
+        fn store_depth_swapchain_images(
+            &mut self,
+            images: Vec<<Self::Api as xr::Graphics>::SwapchainImage>,
+            _format: u32,
+        ) {
+            self.depth_images = images.into_iter().map(|image| image as usize).collect();
+        }
+
+        fn copy_depth_to_swapchain(
+            &self,
+            eye: vr::EVREye,
+            depth_handle: *mut c_void,
+            bounds: vr::VRTextureBounds_t,
+            image_index: usize,
+            _submit_flags: vr::EVRSubmitFlags,
+        ) -> Option<xr::Extent2Di> {
+            if self.gl.is_some() || depth_handle.is_null() {
+                return None;
+            }
+            let &dst = self.depth_images.get(image_index)?;
+            let src_desc = Self::texture_desc(depth_handle);
+            let (src_box, extent) = Self::rect_from_bounds(&src_desc, bounds);
+            if extent.width <= 0 || extent.height <= 0 {
+                return None;
+            }
+            let src = Self::borrow_texture(depth_handle);
+            let dst = Self::borrow_texture(dst as *mut c_void);
+            let src_subresource = if src_desc.ArraySize > 1 {
+                (eye as u32).min(src_desc.ArraySize - 1) * src_desc.MipLevels.max(1)
+            } else {
+                0
+            };
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &*dst,
+                    eye as u32,
+                    0,
+                    0,
+                    0,
+                    &*src,
+                    src_subresource,
+                    Some(&src_box),
+                );
+            }
+            Some(extent)
+        }
+
+        fn auto_depth_for_eye(
+            &self,
+            eye: vr::EVREye,
+            color_texture: Self::OpenVrTexture,
+            bounds: vr::VRTextureBounds_t,
+            clip_planes: crate::system::RecordedClipPlanes,
+        ) -> Option<crate::graphics_backends::AutoDepthCandidate> {
+            if self.gl.is_some() || !auto_depth_enabled() || color_texture.is_null() {
+                return None;
+            }
+            let get_auto_depth = resolve_dxmt_auto_depth()?;
+            let color_desc = Self::texture_desc(color_texture);
+            let (_, extent) = Self::rect_from_bounds(&color_desc, bounds);
+            let mut raw_tex: *mut c_void = std::ptr::null_mut();
+            let mut clear_depth: f32 = 1.0;
+            let hr = unsafe {
+                get_auto_depth(
+                    self.device.as_raw(),
+                    eye as u32,
+                    extent.width.max(0) as u32,
+                    extent.height.max(0) as u32,
+                    &mut raw_tex,
+                    &mut clear_depth,
+                )
+            };
+            if hr != 0 || raw_tex.is_null() {
+                return None;
+            }
+            let (near_z, far_z) = auto_depth_clip_planes(clear_depth, clip_planes);
+            Some(crate::graphics_backends::AutoDepthCandidate {
+                handle: raw_tex,
+                min_depth: 0.0,
+                max_depth: 1.0,
+                near_z,
+                far_z,
+            })
+        }
+
+        fn release_auto_depth_handle(&self, handle: *mut c_void) {
+            if !handle.is_null() {
+                unsafe {
+                    drop(ID3D11Texture2D::from_raw(handle));
+                }
+            }
         }
     }
 
