@@ -143,6 +143,14 @@ impl InteractionProfile for OculusTouch {
             .inverse(),
         }
     }
+
+    fn offset_handgrip_pose(hand: Hand) -> Mat4 {
+        let raw_to_handgrip = Mat4::from_rotation_translation(
+            Quat::from_euler(EulerRot::XYZ, 5.037_f32.to_radians(), 0.0, 0.0),
+            Vec3::new(0.0, 0.003, 0.097),
+        );
+        Self::offset_grip_pose(hand) * raw_to_handgrip
+    }
 }
 
 #[cfg(test)]

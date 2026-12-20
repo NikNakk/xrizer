@@ -7,7 +7,7 @@ pub(super) use bindings::{ClickThresholdParams, GrabParameters};
 
 use crate::input::InteractionProfile;
 use crate::input::action_manifest::context::BindingsLoadContext;
-use crate::input::profiles::LegalPathsT;
+use crate::input::profiles::{InputToXrPath, LegalPathsT};
 use crate::input::{ActionKey, Input, profiles::RunWithProfile, skeletal::SkeletalInputActionData};
 use crate::openxr_data::{self, Hand, SessionData};
 use log::{debug, error, info, warn};
@@ -206,10 +206,12 @@ impl<C: openxr_data::Compositor> Input<C> {
             )
             .unwrap();
 
+        let pose_data = session_data.input_data.pose_data.get().unwrap();
         let mut binding_context = context::BindingsLoadContext::new(
             &sets,
             actions,
-            &session_data.input_data.pose_data.get().unwrap().grip,
+            &pose_data.grip,
+            &pose_data.aim,
             &info_action,
             &haptic_action,
             skeletal_input,
@@ -477,6 +479,12 @@ impl<C: openxr_data::Compositor> Input<C> {
                     .grip_pose
                     .into_iter()
                     .map(|path| xr::Binding::new(context.grip_action, path)),
+            )
+            .chain(
+                InputToXrPath::<P>::new(&self.openxr.instance)
+                    .aim_pose()
+                    .into_iter()
+                    .map(|path| xr::Binding::new(context.aim_action, path)),
             )
             .chain(std::iter::once(xr::Binding::new(
                 context.info_action,
