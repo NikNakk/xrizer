@@ -19,7 +19,7 @@ use crate::openxr_data::{self, Hand, OpenXrData, SessionData};
 use crate::tracy_span;
 use log::trace;
 
-use super::{Input, InteractionProfile, profiles::MainAxisType};
+use super::{BoundPoseType, Input, InteractionProfile, profiles::MainAxisType};
 
 pub enum TrackedDeviceType {
     Hmd,
@@ -51,6 +51,7 @@ impl std::fmt::Debug for TrackedDeviceType {
 pub struct ProfileData {
     properties: &'static ProfileProperties,
     get_hand_offset: fn(Hand) -> Mat4,
+    get_handgrip_offset: fn(Hand) -> Mat4,
     /// For Knuckles, the skeleton thumb tries to accurately match where the physical
     /// thumb is, e.g. the curl depends on which part of the touchpad is being touched,
     /// or how the thumbstick is being pushed, but in GetSkeletalSummaryData with
@@ -65,6 +66,7 @@ impl ProfileData {
         Self {
             properties: P::properties(),
             get_hand_offset: P::offset_grip_pose,
+            get_handgrip_offset: P::offset_handgrip_pose,
             force_estimated_thumb: TypeId::of::<P>() == TypeId::of::<Knuckles>(),
         }
     }
@@ -72,6 +74,11 @@ impl ProfileData {
     #[inline]
     pub fn hand_offset(&self, hand: Hand) -> Mat4 {
         (self.get_hand_offset)(hand)
+    }
+
+    #[inline]
+    pub fn handgrip_offset(&self, hand: Hand) -> Mat4 {
+        (self.get_handgrip_offset)(hand)
     }
 }
 
@@ -108,6 +115,16 @@ fn get_controller_pose(
     controller: &TrackedDevice,
     origin: vr::ETrackingUniverseOrigin,
 ) -> Option<vr::TrackedDevicePose_t> {
+    get_controller_pose_for_type(xr_data, session_data, controller, origin, BoundPoseType::Raw)
+}
+
+fn get_controller_pose_for_type(
+    xr_data: &OpenXrData<impl crate::openxr_data::Compositor>,
+    session_data: &SessionData,
+    controller: &TrackedDevice,
+    origin: vr::ETrackingUniverseOrigin,
+    pose_type: BoundPoseType,
+) -> Option<vr::TrackedDevicePose_t> {
     let hand = controller.get_controller_hand().unwrap();
     let pose_data = session_data.input_data.pose_data.get()?;
 
@@ -116,10 +133,18 @@ fn get_controller_pose(
         Hand::Right => &pose_data.right_space,
     };
 
-    let pose = if let Some(raw) =
-        spaces.try_get_or_init_raw(&controller.profile_data, session_data, pose_data)
-    {
-        let (location, velocity) = raw
+    let space = match pose_type {
+        BoundPoseType::Raw | BoundPoseType::Gdc2015 => {
+            spaces.try_get_or_init_raw(&controller.profile_data, session_data, pose_data)
+        }
+        BoundPoseType::Handgrip => {
+            spaces.try_get_or_init_handgrip(&controller.profile_data, session_data, pose_data)
+        }
+        BoundPoseType::Tip => spaces.try_get_or_init_tip(session_data, pose_data),
+    };
+
+    let pose = if let Some(space) = space {
+        let (location, velocity) = space
             .relate(
                 session_data.get_space_for_origin(origin),
                 xr_data.display_time.get(),
@@ -127,7 +152,7 @@ fn get_controller_pose(
             .ok()?;
         vr::space_relation_to_openvr_pose(location, velocity)
     } else {
-        trace!("Failed to get raw controller space");
+        trace!("Failed to get {pose_type:?} controller space");
         vr::TrackedDevicePose_t::default()
     };
 
@@ -510,6 +535,27 @@ impl<C: openxr_data::Compositor> Input<C> {
             .get_controller_index(hand)?;
 
         self.get_device_pose(controller_index, origin)
+    }
+
+    pub(super) fn get_controller_pose_for_type(
+        &self,
+        hand: Hand,
+        origin: Option<vr::ETrackingUniverseOrigin>,
+        pose_type: BoundPoseType,
+    ) -> Option<vr::TrackedDevicePose_t> {
+        if matches!(pose_type, BoundPoseType::Raw | BoundPoseType::Gdc2015) {
+            return self.get_controller_pose(hand, origin);
+        }
+        let session_data = self.openxr.session_data.get();
+        let devices = session_data.input_data.devices.read().unwrap();
+        let controller = devices.get_controller(hand)?;
+        get_controller_pose_for_type(
+            &self.openxr,
+            &session_data,
+            controller,
+            origin.unwrap_or(session_data.current_origin),
+            pose_type,
+        )
     }
 
     pub fn get_device_pose(

@@ -113,6 +113,7 @@ fn parse_pose_binding<'de, D: serde::Deserializer<'de>>(
     let pose = match pose {
         "raw" => BoundPoseType::Raw,
         "tip" => BoundPoseType::Tip,
+        "handgrip" => BoundPoseType::Handgrip,
         "gdc2015" => BoundPoseType::Gdc2015,
         other => {
             warn!("Unknown pose type: {other:?}");

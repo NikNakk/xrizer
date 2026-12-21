@@ -36,6 +36,11 @@ pub trait InteractionProfile: SupportedProfile + Sized + 'static {
     fn skeletal_input_bindings(converter: &InputToXrPath<Self>) -> SkeletalInputBindings;
     /// Can be extracted from SteamVR rendermodel files, it is the inverse of the "grip" or "openxr_grip" value
     fn offset_grip_pose(_: Hand) -> Mat4;
+    /// Transform from OpenXR grip space to OpenVR's `handgrip` component space.
+    /// Defaults to identity (OpenXR's grip pose).
+    fn offset_handgrip_pose(_: Hand) -> Mat4 {
+        Mat4::IDENTITY
+    }
 }
 
 pub(super) trait RunWithProfile {
@@ -154,6 +159,16 @@ impl<'a, P: InteractionProfile> InputToXrPath<'a, P> {
                 .unwrap(),
             self.instance
                 .string_to_path("/user/hand/right/input/grip/pose")
+                .unwrap(),
+        ]
+    }
+    pub fn aim_pose(&self) -> Vec<xr::Path> {
+        vec![
+            self.instance
+                .string_to_path("/user/hand/left/input/aim/pose")
+                .unwrap(),
+            self.instance
+                .string_to_path("/user/hand/right/input/aim/pose")
                 .unwrap(),
         ]
     }
