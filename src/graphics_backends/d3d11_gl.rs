@@ -5,7 +5,8 @@
 //!   (`wglExportMetalTextureMWXR`, Zink over a Metal Vulkan driver) and the D3D11
 //!   device is DXMT (`IDXMTNativeDevice2`), the same Metal texture is imported as
 //!   D3D11 (typeless, so it can be read in the swapchain's format) and copied with
-//!   one GPU operation per eye. `glFinish` orders GL's rendering before it.
+//!   one GPU operation per eye. `glFinish` orders GL's rendering before it, or the GPU
+//!   does with `XRIZER_GL_GPU_SYNC=1` (`wglSyncMetalCopyMWXR`).
 //! - CPU otherwise: the region is read back and uploaded to a staging texture.
 //!
 //! GL rows run bottom to top. The GPU path copies each eye with one draw that reads
@@ -32,7 +33,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -84,6 +85,18 @@ struct MetalTexture {
     samples: u32,
 }
 
+/// Mesa's `struct wgl_metal_sync_mwxr` (include/GL/mesa_glinterop.h).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+struct MetalSync {
+    /// In: the event we can signal, or 0. Out: the GL context's.
+    event: u64,
+    /// The GPU sets the event to this once the application's GL work has run.
+    rendered: u64,
+    /// The GL context's later work waits for this, so it must be signalled.
+    copied: u64,
+}
+
 /// The typeless family of a DXGI format, so one texture can be read as UNORM or sRGB.
 fn typeless(format: u32) -> Option<u32> {
     match format {
@@ -110,7 +123,8 @@ struct NativeDevice2Vtbl {
         *const D3D11_TEXTURE2D_DESC,
         *mut *mut c_void,
     ) -> HRESULT,
-    import_metal_shared_event: usize,
+    import_metal_shared_event:
+        unsafe extern "system" fn(*mut c_void, u64, *mut *mut c_void) -> HRESULT,
 }
 
 struct NativeDevice(*mut c_void);
@@ -149,6 +163,18 @@ impl NativeDevice {
         }
         Ok(unsafe { ID3D11Texture2D::from_raw(out) })
     }
+
+    fn import_event(&self, event: u64) -> Result<ID3D11Fence, HRESULT> {
+        let mut out = std::ptr::null_mut();
+        let hr = unsafe {
+            let vtbl = &**(self.0 as *mut *const NativeDevice2Vtbl);
+            (vtbl.import_metal_shared_event)(self.0, event, &mut out)
+        };
+        if hr.is_err() || out.is_null() {
+            return Err(hr);
+        }
+        Ok(unsafe { ID3D11Fence::from_raw(out) })
+    }
 }
 
 impl Drop for NativeDevice {
@@ -169,8 +195,37 @@ struct Import {
     texture: ID3D11Texture2D,
 }
 
+/// A GL context's Metal event, imported into D3D11. The import retains the event, so its
+/// address is not reused while we hold it.
+struct SharedFence {
+    event: u64,
+    fence: ID3D11Fence,
+    context: ID3D11DeviceContext4,
+}
+// Owned by the D3D11 backend's device, like the rest of its state.
+unsafe impl Send for SharedFence {}
+
+/// Signals the end of a copy that later GL work waits for, however the copy ends.
+struct CopySignal {
+    fence: ID3D11Fence,
+    context: ID3D11DeviceContext4,
+    value: u64,
+}
+
+impl Drop for CopySignal {
+    fn drop(&mut self) {
+        // DXMT submits the commands so far with the signal.
+        if let Err(error) = unsafe { self.context.Signal(&self.fence, self.value) } {
+            log::error!("OpenGL GPU sync: could not signal the end of a copy: {error}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Gpu {
+    /// XRIZER_GL_GPU_SYNC, until it is found not to work.
+    order_on_gpu: bool,
+    fence: Option<SharedFence>,
     native: Option<NativeDevice>,
     flip: Option<FlipCopy>,
     /// Set once the GPU path is known not to work; the CPU path is used from then on.
@@ -181,6 +236,7 @@ struct Gpu {
 struct GlFns {
     finish: unsafe extern "system" fn(),
     export_metal: Option<unsafe extern "C" fn(GLuint, *mut MetalTexture) -> i32>,
+    sync_metal_copy: Option<unsafe extern "C" fn(*mut MetalSync) -> i32>,
     get_integerv: unsafe extern "system" fn(GLenum, *mut GLint),
     bind_texture: unsafe extern "system" fn(GLenum, GLuint),
     get_tex_level_parameteriv: unsafe extern "system" fn(GLenum, GLint, GLenum, *mut GLint),
@@ -226,9 +282,14 @@ impl GlFns {
                 c"wglExportMetalTextureMWXR".as_ptr().cast(),
             ))
             .map(|p| std::mem::transmute(p));
+            let sync_metal_copy = non_null(wgl_get_proc_address(
+                c"wglSyncMetalCopyMWXR".as_ptr().cast(),
+            ))
+            .map(|p| std::mem::transmute(p));
             Some(Self {
                 finish: load!(core, c"glFinish"),
                 export_metal,
+                sync_metal_copy,
                 get_integerv: load!(core, c"glGetIntegerv"),
                 bind_texture: load!(core, c"glBindTexture"),
                 get_tex_level_parameteriv: load!(core, c"glGetTexLevelParameteriv"),
@@ -612,12 +673,17 @@ impl GlSource {
         }
         // XRIZER_GL_CPU=1 forces CPU copies, for comparisons.
         let force_cpu = std::env::var("XRIZER_GL_CPU").is_ok_and(|v| v == "1");
+        // XRIZER_GL_GPU_SYNC=1 lets the GPU order the copy behind the application's
+        // rendering, instead of waiting here with glFinish. The application can then
+        // prepare its next frame while the GPU draws this one.
+        let order_on_gpu = std::env::var("XRIZER_GL_GPU_SYNC").is_ok_and(|v| v == "1");
         Some(Self {
             gl,
             capture_dir,
             state: Mutex::new(State {
                 gpu: Gpu {
                     disabled: force_cpu,
+                    order_on_gpu,
                     ..Default::default()
                 },
                 fbo,
@@ -714,6 +780,73 @@ impl GlSource {
         }
     }
 
+    /// Has the GPU run the copy recorded next behind the application's GL work, and later
+    /// GL work behind the copy, which ends when the result is dropped. None when that is
+    /// not possible: wait with glFinish.
+    fn order_copy(&self, gpu: &mut Gpu, context: &ID3D11DeviceContext) -> Option<CopySignal> {
+        if !gpu.order_on_gpu {
+            return None;
+        }
+        let signal = self.try_order_copy(gpu, context);
+        if let Err(why) = &signal {
+            log::warn!("OpenGL GPU sync unavailable ({why}); waiting with glFinish");
+            gpu.order_on_gpu = false;
+        }
+        signal.ok()
+    }
+
+    fn try_order_copy(
+        &self,
+        gpu: &mut Gpu,
+        context: &ID3D11DeviceContext,
+    ) -> Result<CopySignal, String> {
+        let sync = self.gl.sync_metal_copy.ok_or("Mesa lacks it")?;
+        let native = gpu.native.as_ref().ok_or("the D3D11 device is not DXMT")?;
+        // GL waits for the copy only once we name its event, so nothing is left waiting
+        // if the import fails.
+        for _ in 0..2 {
+            let mut metal = MetalSync {
+                event: gpu.fence.as_ref().map_or(0, |f| f.event),
+                ..Default::default()
+            };
+            if unsafe { sync(&mut metal) } == 0 {
+                return Err("Mesa cannot share its Metal event".into());
+            }
+            match &gpu.fence {
+                Some(shared) if metal.copied != 0 => {
+                    let signal = CopySignal {
+                        fence: shared.fence.clone(),
+                        context: shared.context.clone(),
+                        value: metal.copied,
+                    };
+                    if let Err(error) =
+                        unsafe { shared.context.Wait(&shared.fence, metal.rendered) }
+                    {
+                        // Dropping the signal releases GL.
+                        return Err(format!("D3D11 wait: {error}"));
+                    }
+                    return Ok(signal);
+                }
+                _ => {
+                    gpu.fence = Some(SharedFence {
+                        event: metal.event,
+                        fence: native
+                            .import_event(metal.event)
+                            .map_err(|hr| format!("DXMT event import: {hr:?}"))?,
+                        context: context
+                            .cast()
+                            .map_err(|e| format!("D3D11.4 context: {e}"))?,
+                    });
+                    log::info!(
+                        "OpenGL GPU sync: imported Metal event {:#x}; no longer waiting with glFinish",
+                        metal.event
+                    );
+                }
+            }
+        }
+        Err("Mesa's Metal event keeps changing".into())
+    }
+
     /// Copies the submitted texture's region into `dst`'s array slice `dst_slice`,
     /// upright unless the bounds invert it (`flip` false). Returns the copied extent,
     /// or None after logging why.
@@ -739,7 +872,10 @@ impl GlSource {
             }
             // The copy runs on DXMT's queue: GL's rendering must be complete first.
             let waiting = std::time::Instant::now();
-            unsafe { (self.gl.finish)() };
+            let copy_signal = self.order_copy(&mut state.gpu, context);
+            if copy_signal.is_none() {
+                unsafe { (self.gl.finish)() };
+            }
             state.gl_wait += waiting.elapsed();
             let src_box = D3D11_BOX {
                 left: region.x as u32,
@@ -757,6 +893,7 @@ impl GlSource {
                         Err(error) => {
                             log::warn!("no flipping copy ({error}); using CPU copies");
                             state.gpu.disabled = true;
+                            drop(copy_signal);
                             drop(state);
                             return self
                                 .copy(device, context, eye, texture, bounds, flip, dst, dst_slice);
@@ -773,6 +910,7 @@ impl GlSource {
                     context.CopySubresourceRegion(dst, dst_slice, 0, 0, 0, &src, 0, Some(&src_box))
                 };
             }
+            drop(copy_signal);
             let slot = eye as usize & 1;
             state.eye_copies[slot] += 1;
             let n = state.eye_copies[slot];

@@ -88,6 +88,8 @@ _XRIZER_TRACKER_SERIALS_ - This is a semi-colon (`;`) separated list of device s
 
 _XRIZER_D3D11_RECOPY_FIRST_EYE_ - Set to `1` for D3D11 games that submit their first eye before they have finished drawing into it, such as The Witness in `-vr` mode, where that eye shows a mix of two images. xrizer copies each eye as it is submitted, while SteamVR reads the textures later; with this set, xrizer copies the first eye again when the second eye is submitted. A game that draws both eyes in turn into the same texture and region is left as it is.
 
+_XRIZER_GL_GPU_SYNC_ - Set to `1` for OpenGL games on Zink and DXMT (macOS) to have the GPU run each eye's copy behind the game's rendering, instead of waiting on the CPU with `glFinish`. The game can then prepare its next frame while the GPU draws this one. It needs a Mesa build with `wglSyncMetalCopyMWXR` and a Threshold XR Vulkan layer that exports semaphores; without them xrizer logs why and waits as before.
+
 # See also
 
 - [OpenComposite](https://gitlab.com/znixian/OpenOVR) - The original OpenVR/OpenXR implementation, much more mature than xrizer. Some of the code in this repo was rewritten based on OpenComposite.
